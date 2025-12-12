@@ -1,0 +1,115 @@
+4. Evaluating Sales Trends with Incomplete Retail Data
+A retail chain provides monthly sales for 5 years but data has:
+ Missing months
+ Negative values (data-entry errors)
+ Inconsistent category labels
+Create a robust EDA model that:
+1. Cleans invalid data using custom rules.
+2. Reconstructs missing months using time-series interpolation.
+3. Performs category-wise aggregation.
+4. Visualizes seasonality using an interactive timeline.
+
+Evaluate insights gained before and after cleaning.
+
+
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(zoo)
+library(plotly)
+
+# ===============================================
+# 1. SIMULATE RAW MONTHLY SALES DATA (5 YEARS)
+# ===============================================
+
+set.seed(200)
+
+dates <- seq.Date(as.Date("2020-01-01"), as.Date("2024-12-01"), by = "month")
+
+raw_df <- data.frame(
+  Month = sample(dates, length(dates) - sample(6:12,1)),  # randomly remove months (missing)
+  Category = sample(c("electronics", "ELECTRONICS", "Elec", 
+                      "fashion", "Fashion", "FASH",
+                      "grocery", "GROCERY","Groceries"), 
+                    length(dates) - 8, replace = TRUE),
+  Sales = rnorm(length(dates) - 8, 50000, 8000)
+)
+
+# Inject invalid data
+raw_df$Sales[sample(1:nrow(raw_df), 10)] <- -5000   # negative errors
+raw_df$Category[sample(1:nrow(raw_df), 10)] <- " Elec "  # messy spacing
+
+
+---------------------1---------------------
+
+clean_df <- raw_df %>%
+  mutate(
+    Sales = ifelse(Sales < 0, NA, Sales),
+
+    Category = trimws(tolower(Category)),
+
+    Category = case_when(
+      Category %in% c("electronics", "elec") ~ "Electronics",
+      Category %in% c("fashion", "fash") ~ "Fashion",
+      Category %in% c("grocery", "groceries") ~ "Grocery",
+      TRUE ~ "Other"
+    )
+  )
+
+complete_months <- data.frame(Month = dates)
+
+interpolated_df <- complete_months %>%
+  left_join(clean_df, by = "Month") %>%
+  arrange(Month)
+
+# Forward + backward interpolation for Sales
+interpolated_df$Sales <- na.approx(interpolated_df$Sales, rule = 2)
+
+---------------------3--------------------
+
+agg_df <- interpolated_df %>%
+  group_by(Month, Category) %>%
+  summarise(Total_Sales = sum(Sales, na.rm = TRUE), .groups = "drop")
+
+
+----------------------4--------------------
+
+
+plot <- agg_df %>%
+  plot_ly(
+    x = ~Month,
+    y = ~Total_Sales,
+    color = ~Category,
+    type = 'scatter',
+    mode = 'lines+markers'
+  ) %>%
+  layout(
+    title = "Interactive Retail Sales Trend (Cleaned & Interpolated)",
+    xaxis = list(title = "Month"),
+    yaxis = list(title = "Sales")
+  )
+
+plot
+
+summary_before <- raw_df %>%
+  group_by(Category) %>%
+  summarise(
+    Avg_Sales = mean(Sales, na.rm = TRUE),
+    Missing_Months = length(dates) - n(),
+    Invalid_Sales = sum(Sales < 0),
+    .groups = "drop"
+  )
+summary_before
+
+
+
+summary_after <- agg_df %>%
+  group_by(Category) %>%
+  summarise(
+    Avg_Sales = mean(Total_Sales),
+    Max_Sales = max(Total_Sales),
+    Min_Sales = min(Total_Sales),
+    .groups = "drop"
+  )
+summary_after
+

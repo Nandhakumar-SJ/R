@@ -1,0 +1,70 @@
+11s
+
+Agricultural researchers want to remove noise caused by faulty soil measurements.
+1. Remove rows where soil nitrogen (N), phosphorus (P), or organic matter
+values are NA.
+2. Filter only crops with yield greater than zero.
+3. Detect unrealistic soil values (e.g., N &gt; 500) and remove them.
+4. Using IQR, find outliers in rainfall and temperature.
+5. Draw a scatterplot matrix (GGally::ggpairs) to visualize relationships.
+6. Use color-based scatterplots (aes(color = rainfall)) to study the effect of
+rainfall on yield.
+
+
+# Load libraries
+library(dplyr)
+library(GGally)
+library(ggplot2)
+
+# -----------------------------
+# 1. Remove rows where N, P, or organic matter are NA
+# -----------------------------
+clean_data <- agri_data %>%
+  filter(!is.na(N), !is.na(P), !is.na(organic_matter))
+
+# -----------------------------
+# 2. Keep only crops with yield > 0
+# -----------------------------
+clean_data <- clean_data %>%
+  filter(yield > 0)
+
+# -----------------------------
+# 3. Remove unrealistic soil values (N > 500)
+# -----------------------------
+clean_data <- clean_data %>%
+  filter(N <= 500)
+
+# -----------------------------
+# 4. Detect outliers in rainfall and temperature using IQR
+# -----------------------------
+
+# Function to remove IQR outliers
+remove_outliers <- function(x) {
+  Q1 <- quantile(x, 0.25, na.rm = TRUE)
+  Q3 <- quantile(x, 0.75, na.rm = TRUE)
+  IQR <- Q3 - Q1
+  lower <- Q1 - 1.5 * IQR
+  upper <- Q3 + 1.5 * IQR
+  x >= lower & x <= upper
+}
+
+clean_data <- clean_data %>%
+  filter(remove_outliers(rainfall),
+         remove_outliers(temperature))
+
+# -----------------------------
+# 5. Scatterplot matrix (GGally::ggpairs)
+# -----------------------------
+ggpairs(clean_data[, c("yield", "N", "P", "rainfall", "temperature")])
+
+# -----------------------------
+# 6. Color-based scatterplot: rainfall effect on yield
+# -----------------------------
+ggplot(clean_data, aes(x = temperature, y = yield, color = rainfall)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_gradient(low = "blue", high = "red") +
+  labs(title = "Effect of Rainfall on Crop Yield",
+       x = "Temperature",
+       y = "Yield",
+       color = "Rainfall (mm)") +
+  theme_minimal()

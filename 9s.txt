@@ -1,0 +1,109 @@
+9s
+
+
+A retailer wants to analyze only relevant variables for decision-making.
+1. Filter out variables unrelated to sales (e.g., product description, remarks).
+Keep only numeric KPIs.
+2. Using select(), create a mini dataset with only:
+o Product
+o Region
+o Month
+o Sales
+3. Filter rows where sales are negative or null (data errors) and clean them.
+4. Detect outliers in sales volume using IQR and remove them.
+
+5. Draw a line chart of monthly sales before and after removing outliers.
+Compare visually.
+6. Use facet_wrap() to visualize regional sales trends by product category.
+
+
+
+# --------------------------------------------------------
+# Load libraries
+# --------------------------------------------------------
+library(dplyr)
+library(ggplot2)
+
+# --------------------------------------------------------
+# 1. Load dataset & keep only numeric KPI variables
+# (remove descriptions, remarks, comments, etc.)
+# --------------------------------------------------------
+data <- read.csv("retail_sales.csv")
+
+# Example of removing text-based irrelevant columns
+clean_vars <- data %>%
+  select(-contains("description"),
+         -contains("remarks"),
+         -contains("comment"))
+
+# --------------------------------------------------------
+# 2. Create mini dataset with Product, Region, Month, Sales
+# --------------------------------------------------------
+mini <- clean_vars %>%
+  select(Product, Region, Month, Sales)
+
+head(mini)
+
+# --------------------------------------------------------
+# 3. Remove rows where sales are negative or NA
+# --------------------------------------------------------
+mini_clean <- mini %>%
+  filter(!is.na(Sales), Sales >= 0)
+
+cat("Rows before cleaning:", nrow(mini), "\n")
+cat("Rows after cleaning :", nrow(mini_clean), "\n")
+
+# --------------------------------------------------------
+# 4. Detect and remove SALES outliers using IQR
+# --------------------------------------------------------
+Q1 <- quantile(mini_clean$Sales, 0.25)
+Q3 <- quantile(mini_clean$Sales, 0.75)
+IQR_val <- Q3 - Q1
+
+lower <- Q1 - 1.5 * IQR_val
+upper <- Q3 + 1.5 * IQR_val
+
+mini_no_outliers <- mini_clean %>%
+  filter(Sales >= lower & Sales <= upper)
+
+cat("Outliers removed:", nrow(mini_clean) - nrow(mini_no_outliers), "\n")
+
+# --------------------------------------------------------
+# 5. Line chart: Monthly sales (before vs after outlier removal)
+# --------------------------------------------------------
+
+# Before
+p_before <- ggplot(mini_clean, aes(x = Month, y = Sales, color = Product, group = Product)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Monthly Sales Before Removing Outliers",
+    x = "Month",
+    y = "Sales"
+  ) +
+  theme_minimal()
+
+# After
+p_after <- ggplot(mini_no_outliers, aes(x = Month, y = Sales, color = Product, group = Product)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Monthly Sales After Removing Outliers",
+    x = "Month",
+    y = "Sales"
+  ) +
+  theme_minimal()
+
+print(p_before)
+print(p_after)
+
+# --------------------------------------------------------
+# 6. facet_wrap(): Regional sales trends by product
+# --------------------------------------------------------
+ggplot(mini_no_outliers, aes(x = Month, y = Sales, color = Product, group = Product)) +
+  geom_line(size = 1) +
+  facet_wrap(~ Region, scales = "free_y") +
+  labs(
+    title = "Regional Sales Trends by Product Category",
+    x = "Month",
+    y = "Sales"
+  ) +
+  theme_minimal()

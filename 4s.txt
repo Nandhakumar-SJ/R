@@ -1,0 +1,177 @@
+4s
+
+
+A government pollution control board wants to analyze air quality trends across
+Indian cities to plan environmental interventions.
+1. Import and clean the dataset. Identify missing values and handle them
+appropriately.
+2. Visualize PM2.5, PM10, NO₂, and SO₂ trends for major cities using line
+charts.
+3. Create a monthly average pollution plot and detect seasonal variations.
+4. Build correlation plots to identify which pollutants rise together.
+5. Use boxplots to compare pollutant levels across different cities.
+6. Perform clustering to group cities based on pollution profiles. Visualize
+clusters on a scatterplot.
+7. Based on your results, propose air-quality improvement policies.
+
+
+###############################################################
+# Air Quality Analysis Across Indian Cities – Full R Program
+###############################################################
+
+# Install packages if needed:
+# install.packages(c("tidyverse","lubridate","GGally","factoextra","reshape2"))
+
+library(tidyverse)
+library(lubridate)
+library(GGally)
+library(factoextra)
+library(reshape2)
+
+# ------------------------------------------------------------
+# 1. Import & Clean Dataset
+# ------------------------------------------------------------
+
+file_path <- "pollution_data.csv"   # <-- Change this to your dataset
+
+df_raw <- read_csv(file_path, guess_max = 50000)
+df <- df_raw %>% rename_all(tolower)
+
+# Expected columns (change if needed)
+# city | date | pm25 | pm10 | no2 | so2
+
+# Parse date
+df$date <- parse_date_time(df$date, orders = c("Y-m-d","d/m/Y","Ymd"))
+
+# Identify missing values
+print(colSums(is.na(df)))
+
+# Handle missing values:
+df <- df %>%
+  mutate(
+    pm25 = ifelse(is.na(pm25), median(pm25, na.rm = TRUE), pm25),
+    pm10 = ifelse(is.na(pm10), median(pm10, na.rm = TRUE), pm10),
+    no2  = ifelse(is.na(no2),  median(no2, na.rm = TRUE), no2),
+    so2  = ifelse(is.na(so2),  median(so2, na.rm = TRUE), so2)
+  )
+
+# ------------------------------------------------------------
+# 2. Line Charts for PM2.5, PM10, NO2, SO2 Trends for Major Cities
+# ------------------------------------------------------------
+
+major_cities <- df %>%
+  count(city, sort = TRUE) %>% slice(1:5) %>% pull(city)
+
+df_major <- df %>% filter(city %in% major_cities)
+
+p1 <- ggplot(df_major, aes(date, pm25, color = city)) +
+  geom_line() + theme_minimal() +
+  labs(title = "PM2.5 Trend for Major Cities")
+
+p2 <- ggplot(df_major, aes(date, pm10, color = city)) +
+  geom_line() + theme_minimal() +
+  labs(title = "PM10 Trend for Major Cities")
+
+p3 <- ggplot(df_major, aes(date, no2, color = city)) +
+  geom_line() + theme_minimal() +
+  labs(title = "NO2 Trend for Major Cities")
+
+p4 <- ggplot(df_major, aes(date, so2, color = city)) +
+  geom_line() + theme_minimal() +
+  labs(title = "SO2 Trend for Major Cities")
+
+print(p1); print(p2); print(p3); print(p4)
+
+# ------------------------------------------------------------
+# 3. Monthly Average Pollution & Seasonal Variation
+# ------------------------------------------------------------
+
+df_month <- df %>%
+  mutate(month = floor_date(date, "month")) %>%
+  group_by(month) %>%
+  summarise(
+    pm25 = mean(pm25, na.rm = TRUE),
+    pm10 = mean(pm10, na.rm = TRUE),
+    no2  = mean(no2,  na.rm = TRUE),
+    so2  = mean(so2,  na.rm = TRUE)
+  )
+
+df_month_melt <- melt(df_month, id.vars = "month")
+
+p5 <- ggplot(df_month_melt, aes(month, value, color = variable)) +
+  geom_line(size = 1.1) + theme_minimal() +
+  labs(title = "Monthly Average Pollution – Seasonal Trends",
+       x = "Month", y = "Pollution Level")
+
+print(p5)
+
+# ------------------------------------------------------------
+# 4. Correlation Plots Between Pollutants
+# ------------------------------------------------------------
+
+pollutant_df <- df %>% select(pm25, pm10, no2, so2)
+
+p6 <- ggpairs(pollutant_df)
+print(p6)
+
+# ------------------------------------------------------------
+# 5. Boxplots Comparing Pollution Across Cities
+# ------------------------------------------------------------
+
+p7 <- ggplot(df, aes(city, pm25, fill = city)) +
+  geom_boxplot() + theme_minimal() +
+  labs(title = "PM2.5 Levels Across Cities")
+
+p8 <- ggplot(df, aes(city, pm10, fill = city)) +
+  geom_boxplot() + theme_minimal() +
+  labs(title = "PM10 Levels Across Cities")
+
+print(p7); print(p8)
+
+# ------------------------------------------------------------
+# 6. Clustering Cities Based on Pollution Profile
+# ------------------------------------------------------------
+
+city_profiles <- df %>%
+  group_by(city) %>%
+  summarise(
+    pm25 = mean(pm25),
+    pm10 = mean(pm10),
+    no2  = mean(no2),
+    so2  = mean(so2)
+  ) %>% column_to_rownames("city")
+
+# Scale data
+scaled <- scale(city_profiles)
+
+# k-means clustering
+set.seed(123)
+clusters <- kmeans(scaled, centers = 3, nstart = 20)
+
+city_profiles$cluster <- factor(clusters$cluster)
+
+p9 <- fviz_cluster(clusters, data = scaled) +
+  labs(title = "City Clusters Based on Pollution Profiles")
+
+print(p9)
+
+# ------------------------------------------------------------
+# 7. Policy Recommendations Based on Analysis
+# ------------------------------------------------------------
+
+cat("\n================ POLICY RECOMMENDATIONS ================\n")
+cat("1. Cities in the high-pollution cluster require immediate interventions.\n")
+cat("2. Seasonal peaks (winter spike in PM2.5/PM10) suggest need for:\n")
+cat("   • stricter construction dust control\n")
+cat("   • traffic restrictions\n")
+cat("   • festival-related smoke reduction campaigns\n")
+cat("3. Strong pollutant correlations indicate shared emission sources:\n")
+cat("     - PM2.5 + NO2 → traffic and industrial activity\n")
+cat("     - PM10 + SO2 → coal combustion and dust\n")
+cat("4. Encourage public transport expansion and EV adoption.\n")
+cat("5. Enforce industrial emission audits in high-risk cities.\n")
+cat("6. Deploy low-cost sensors for real-time monitoring.\n")
+cat("7. Implement city-specific pollution action plans using cluster results.\n")
+cat("=========================================================\n")
+
+

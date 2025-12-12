@@ -1,0 +1,98 @@
+12s
+
+Analysts want a clean subset of high-frequency stock data.
+1. Filter only trading hours (9:15 AM – 3:30 PM). Remove after-hours data.
+2. Remove rows with NA values in Open, High, Low, Close columns.
+3. Use IQR to remove abnormal spikes in high-frequency prices.
+4. Select only key variables (Open, Close, Volume) for trend analysis.
+5. Plot candlestick charts before and after outlier removal.
+6. Create a multi-line plot comparing open and close price trends for a given
+stock.
+
+# Load libraries
+library(dplyr)
+library(ggplot2)
+library(quantmod)
+library(lubridate)
+library(tidyr)
+
+# --------------------------------------------------------
+# Load dataset
+# --------------------------------------------------------
+stock_data <- read.csv("highfreq_stock.csv")
+
+# Convert Datetime column
+stock_data$Datetime <- ymd_hms(stock_data$Datetime)
+
+# --------------------------------------------------------
+# 1. Filter only trading hours (9:15 AM – 3:30 PM)
+# --------------------------------------------------------
+stock_data <- stock_data %>%
+  filter(hour(Datetime) >= 9 & hour(Datetime) <= 15,
+         !(hour(Datetime) == 9 & minute(Datetime) < 15),
+         !(hour(Datetime) == 15 & minute(Datetime) > 30))
+
+cat("Rows after trading hours filter:", nrow(stock_data), "\n")
+
+# --------------------------------------------------------
+# 2. Remove rows with NA in OHLC
+# --------------------------------------------------------
+stock_clean <- stock_data %>%
+  filter(!is.na(Open), !is.na(High), !is.na(Low), !is.na(Close))
+
+cat("Rows after removing NAs:", nrow(stock_clean), "\n")
+
+# --------------------------------------------------------
+# 3. Remove abnormal spikes using IQR
+# --------------------------------------------------------
+remove_outliers <- function(x) {
+  Q1 <- quantile(x, 0.25, na.rm = TRUE)
+  Q3 <- quantile(x, 0.75, na.rm = TRUE)
+  IQR_val <- Q3 - Q1
+  x >= (Q1 - 1.5 * IQR_val) & x <= (Q3 + 1.5 * IQR_val)
+}
+
+stock_clean <- stock_clean %>%
+  filter(remove_outliers(Open),
+         remove_outliers(High),
+         remove_outliers(Low),
+         remove_outliers(Close))
+
+cat("Rows after removing spikes:", nrow(stock_clean), "\n")
+
+# --------------------------------------------------------
+# 4. Select only key variables
+# --------------------------------------------------------
+stock_trend <- stock_clean %>%
+  select(Datetime, Stock, Open, Close, Volume)
+
+# --------------------------------------------------------
+# 5. Candlestick chart (before vs after cleaning)
+# --------------------------------------------------------
+# Prepare xts object for quantmod
+candlestick_data <- stock_clean %>%
+  filter(Stock == unique(Stock)[1]) %>% # example: first stock
+  select(Datetime, Open, High, Low, Close, Volume)
+
+candlestick_xts <- xts(candlestick_data[,2:5], order.by = candlestick_data$Datetime)
+
+# Plot candlestick
+chartSeries(candlestick_xts, type = "candlesticks", theme = chartTheme("white"),
+            name = paste("Candlestick Chart -", unique(candlestick_data$Stock)))
+
+# --------------------------------------------------------
+# 6. Multi-line plot: Open vs Close trends
+# --------------------------------------------------------
+stock_plot <- stock_trend %>%
+  filter(Stock == unique(Stock)[1]) %>%
+  pivot_longer(cols = c(Open, Close), names_to = "Price_Type", values_to = "Price")
+
+ggplot(stock_plot, aes(x = Datetime, y = Price, color = Price_Type)) +
+  geom_line(size = 1) +
+  labs(
+    title = paste("Open vs Close Price Trends -", unique(stock_plot$Stock)[1]),
+    x = "Datetime",
+    y = "Price",
+    color = "Price Type"
+  ) +
+  theme_minimal()

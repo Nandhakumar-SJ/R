@@ -1,0 +1,328 @@
+3s
+
+A retail chain wants to evaluate sales performance across products, regions, and
+time periods to optimize inventory and supply chain decisions.
+1. Load and clean the dataset in R. Create summary tables for sales by
+category, region, and month.
+2. Draw a time-series plot of monthly sales and identify seasonal trends.
+3. Use ggplot2 to create a stacked bar chart of sales across product categories.
+4. Identify top 10 best-selling SKUs and visualize them using a Pareto chart
+(80/20 analysis).
+5. Using correlation analysis, examine relationships among price, discounts, and
+sales volume.
+
+6. Build a simple forecasting model using ARIMA or ETS. Compare forecast vs.
+actual values.
+7. Recommend strategies for inventory stocking based on your EDA.
+
+
+# retail_sales_eda.R
+# EDA + Visualization + Forecasting for retail sales
+#
+# Required packages:
+# install.packages(c("tidyverse","lubridate","forecast","scales","ggrepel","gridExtra"))
+#
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(scales)
+library(ggrepel)
+library(gridExtra)
+
+# -----------------------------
+# 0. Settings / Input
+# -----------------------------
+file_path <- "retail_sales.csv"    # <-- change to your file
+# Expected minimal columns (if different, edit column names below):
+# "order_date" (or "date"), "sku", "category", "region", "quantity", "price", "discount", "sales"
+# sales = quantity * (price - discount) OR provided directly
+
+# -----------------------------
+# 1. Load and clean dataset
+# -----------------------------
+df_raw <- read_csv(file_path, guess_max = 20000)
+
+# Quick look
+cat("Data loaded: ", nrow(df_raw), "rows, ", ncol(df_raw), "columns\n")
+print(head(df_raw))
+print(colnames(df_raw))
+
+# Standardize column names to lower case
+df <- df_raw %>% rename_all(~tolower(gsub("\\s+","_",.)))
+
+# Identify / set columns (customize if your file uses different names)
+# We'll try to auto-detect common names:
+date_col <- intersect(names(df), c("order_date","date","sales_date","transaction_date")) %>% first()
+sku_col  <- intersect(names(df), c("sku","product_sku","product_id","product")) %>% first()
+cat_col  <- intersect(names(df), c("category","product_category")) %>% first()
+region_col <- intersect(names(df), c("region","store_region","state")) %>% first()
+qty_col  <- intersect(names(df), c("quantity","qty","units_sold")) %>% first()
+price_col <- intersect(names(df), c("price","unit_price")) %>% first()
+disc_col  <- intersect(names(df), c("discount","disc")) %>% first()
+sales_col <- intersect(names(df), c("sales","revenue","amount")) %>% first()
+
+# Basic checks
+required <- c(date_col, sku_col, cat_col, region_col)
+if(any(is.na(required))) {
+  stop("Couldn't find some required columns automatically. Edit the script to point to correct column names.")
+}
+
+# Parse dates
+df[[date_col]] <- parse_date_time(as.character(df[[date_col]]),
+                                 orders = c("Ymd","Y-m-d","d/m/Y","Ymd HMS","Y-m-d H:M:S","m/d/Y"))
+
+# Ensure numeric cols exist (create sales if missing)
+if(is.null(sales_col)) {
+  if(!is.null(qty_col) && !is.null(price_col)) {
+    # assume discount may be NA
+    if(is.null(disc_col)) {
+      df <- df %>% mutate(!!sales_col := !!sym(qty_col) * !!sym(price_col))
+    } else {
+      df <- df %>% mutate(!!sales_col := !!sym(qty_col) * ( !!sym(price_col) - coalesce(!!sym(disc_col),0) ))
+    }
+    sales_col <- "sales"   # virtual name; ensure present below
+    df <- df %>% rename(!!sales_col := !!sym(sales_col))
+  } else {
+    stop("No sales column and insufficient data to compute sales (need quantity + price).")
+  }
+}
+
+# Create consistent column names vars
+DATE <- date_col
+SKU  <- sku_col
+CAT  <- cat_col
+REG  <- region_col
+QTY  <- qty_col
+PRICE <- price_col
+DISC  <- disc_col
+SALES <- sales_col
+
+# Quick cleaning: drop rows with missing date or sku or sales
+df <- df %>%
+  filter(!is.na(.data[[DATE]]), !is.na(.data[[SKU]])) %>%
+  mutate(
+    category = as.character(.data[[CAT]]),
+    region = as.character(.data[[REG]])
+  ) %>%
+  mutate(sales = as.numeric(.data[[SALES]]))
+
+# Replace obvious negative or zero sales if they are invalid (optionally keep returns)
+df <- df %>%
+  filter(!is.na(sales))   # keep only rows with sales numbers
+
+# Create Year-Month for monthly aggregation
+df <- df %>% mutate(year = year(.data[[DATE]]), month = month(.data[[DATE]]),
+                    ym = floor_date(.data[[DATE]], unit = "month"))
+
+# -----------------------------
+# 1b. Summary tables
+# -----------------------------
+sales_by_category <- df %>%
+  group_by(category) %>%
+  summarise(total_sales = sum(sales, na.rm = TRUE),
+            total_qty = sum(ifelse(is.null(QTY), 0, as.numeric(.data[[QTY]])), na.rm = TRUE),
+            n_orders = n()) %>%
+  arrange(desc(total_sales))
+
+sales_by_region <- df %>%
+  group_by(region) %>%
+  summarise(total_sales = sum(sales, na.rm = TRUE),
+            n_orders = n()) %>%
+  arrange(desc(total_sales))
+
+sales_by_month <- df %>%
+  group_by(ym) %>%
+  summarise(monthly_sales = sum(sales, na.rm = TRUE)) %>%
+  arrange(ym)
+
+# Print top rows
+cat("\nTop categories by sales:\n"); print(head(sales_by_category, 10))
+cat("\nTop regions by sales:\n"); print(head(sales_by_region, 10))
+cat("\nMonthly sales (head):\n"); print(head(sales_by_month, 12))
+
+# -----------------------------
+# 2. Time-series plot of monthly sales & seasonality
+# -----------------------------
+p1 <- ggplot(sales_by_month, aes(x = ym, y = monthly_sales)) +
+  geom_line(size = 1) + geom_point() +
+  labs(title = "Monthly Total Sales", x = "Month", y = "Sales") +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "3 months") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Decompose seasonality if series long enough
+if(nrow(sales_by_month) >= 24) {
+  ts_sales <- ts(sales_by_month$monthly_sales, start = c(year(min(sales_by_month$ym)), month(min(sales_by_month$ym))), frequency = 12)
+  decomp <- stl(ts_sales, s.window = "periodic")
+  # plot decomp components
+  png("monthly_sales_decomposition.png", width = 900, height = 700)
+  plot(decomp, main = "STL Decomposition of Monthly Sales")
+  dev.off()
+  cat("Saved STL decomposition plot as monthly_sales_decomposition.png\n")
+} else {
+  cat("Not enough months for robust seasonal decomposition (need >=24 months).\n")
+}
+
+# Save time-series plot
+ggsave("monthly_sales_timeseries.png", p1, width = 10, height = 5)
+cat("Saved monthly sales time-series as monthly_sales_timeseries.png\n")
+
+# -----------------------------
+# 3. Stacked bar chart: sales across categories by month (top categories)
+# -----------------------------
+# Keep top K categories to avoid clutter
+topK <- 8
+top_cats <- sales_by_category$category[1:topK]
+cat("Top categories used in stacked chart:", paste(top_cats, collapse=", "), "\n")
+
+stack_df <- df %>%
+  mutate(category = ifelse(category %in% top_cats, category, "Other")) %>%
+  group_by(ym, category) %>%
+  summarise(sales = sum(sales, na.rm = TRUE), .groups = "drop")
+
+p2 <- ggplot(stack_df, aes(x = ym, y = sales, fill = category)) +
+  geom_bar(stat = "identity") +
+  labs(title = "Monthly Sales by Category (stacked)", x = "Month", y = "Sales") +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "3 months") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("stacked_sales_by_category.png", p2, width = 10, height = 5)
+cat("Saved stacked bar chart as stacked_sales_by_category.png\n")
+
+# -----------------------------
+# 4. Pareto chart: top 10 SKUs (80/20)
+# -----------------------------
+sku_sales <- df %>%
+  group_by(.data[[SKU]]) %>%
+  summarise(total_sales = sum(sales, na.rm = TRUE)) %>%
+  arrange(desc(total_sales)) %>%
+  ungroup() %>%
+  mutate(cum_sales = cumsum(total_sales),
+         pct = total_sales / sum(total_sales),
+         cum_pct = cum_sales / sum(total_sales))
+
+top10_skus <- sku_sales %>% slice(1:10)
+print(top10_skus)
+
+# Pareto chart: bars for top SKUs + cumulative line
+pareto_df <- sku_sales %>% slice(1:20)
+p3 <- ggplot(pareto_df, aes(x = reorder(.data[[SKU]], -total_sales), y = total_sales)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  geom_line(aes(y = cum_pct * max(total_sales), group = 1), color = "red", size = 1) +
+  geom_point(aes(y = cum_pct * max(total_sales)), color = "red") +
+  scale_y_continuous(sec.axis = sec_axis(~./max(pareto_df$total_sales), name = "Cumulative %")) +
+  labs(x = "SKU (descending sales)", y = "Sales", title = "Pareto Chart of SKU Sales (Top 20)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("pareto_sku_sales.png", p3, width = 10, height = 5)
+cat("Saved Pareto chart as pareto_sku_sales.png\n")
+
+# Display top 10 SKUs table
+cat("\nTop 10 SKUs by sales:\n")
+print(top10_skus)
+
+# -----------------------------
+# 5. Correlation among price, discount, sales volume
+# -----------------------------
+# Ensure we have numeric columns: price, discount, quantity (or sales and price)
+if(!is.null(PRICE) & !is.null(DISC) & !is.null(QTY)) {
+  corr_df <- df %>% select(!!sym(PRICE), !!sym(DISC), !!sym(QTY)) %>% rename(price = !!sym(PRICE), discount = !!sym(DISC), qty = !!sym(QTY))
+} else if(!is.null(PRICE) & !is.null(DISC)) {
+  # use sales as proxy for volume if QTY missing
+  corr_df <- df %>% select(!!sym(PRICE), !!sym(DISC), sales) %>% rename(price = !!sym(PRICE), discount = !!sym(DISC), qty = sales)
+} else {
+  corr_df <- df %>% select(sales) %>% mutate(price = NA, discount = NA, qty = sales)
+}
+
+corr_mat <- cor(corr_df %>% select_if(is.numeric), use = "pairwise.complete.obs")
+cat("\nCorrelation matrix (price, discount, qty/sales):\n")
+print(round(corr_mat, 3))
+
+# Scatter plots with smoothers
+p_price_qty <- ggplot(df, aes(x = .data[[PRICE]], y = if(!is.null(QTY)) .data[[QTY]] else sales)) +
+  geom_point(alpha = 0.3) + geom_smooth(method = "loess") +
+  labs(title = "Price vs Volume (or Sales)", x = "Price", y = "Quantity / Sales") + theme_minimal()
+ggsave("price_vs_qty.png", p_price_qty, width = 7, height = 5)
+
+p_disc_sales <- ggplot(df, aes(x = if(!is.null(DISC)) .data[[DISC]] else 0, y = sales)) +
+  geom_point(alpha = 0.3) + geom_smooth(method = "loess") +
+  labs(title = "Discount vs Sales", x = "Discount", y = "Sales") + theme_minimal()
+ggsave("discount_vs_sales.png", p_disc_sales, width = 7, height = 5)
+cat("Saved price/discount scatter plots\n")
+
+# -----------------------------
+# 6. Forecasting: ARIMA / ETS on monthly total sales
+# -----------------------------
+# Prepare monthly series
+ms <- sales_by_month %>% arrange(ym)
+start_year <- year(min(ms$ym))
+start_month <- month(min(ms$ym))
+sales_ts <- ts(ms$monthly_sales, start = c(start_year, start_month), frequency = 12)
+
+# Train-test split: last 12 months as test if >= 24 months
+h <- 12
+if(length(sales_ts) < (h + 12)) {
+  h <- round(length(sales_ts)/4)  # fallback: forecast 1/4 of data
+  cat("Smaller dataset, using h =", h, "for test horizon\n")
+}
+train_ts <- window(sales_ts, end = c(time(sales_ts)[length(sales_ts)-h]))
+test_ts  <- window(sales_ts, start = c(time(sales_ts)[length(sales_ts)-h+1]))
+
+# Fit auto.arima and ETS
+fit_arima <- auto.arima(train_ts)
+fit_ets   <- ets(train_ts)
+
+f_arima <- forecast(fit_arima, h = h)
+f_ets   <- forecast(fit_ets, h = h)
+
+# Compare forecasts vs actual
+accuracy_arima <- accuracy(f_arima, test_ts)
+accuracy_ets   <- accuracy(f_ets, test_ts)
+cat("\nARIMA accuracy on test set:\n"); print(accuracy_arima)
+cat("\nETS accuracy on test set:\n"); print(accuracy_ets)
+
+# Plot forecasts vs actual
+df_fore <- tibble(
+  date = seq(from = as.Date(ms$ym[length(ms$ym)-h+1]), by = "month", length.out = h),
+  actual = as.numeric(test_ts),
+  arima = as.numeric(f_arima$mean),
+  ets   = as.numeric(f_ets$mean)
+)
+
+p_fore <- ggplot() +
+  geom_line(data = ms, aes(x = ym, y = monthly_sales), color = "grey70") +
+  geom_line(data = df_fore, aes(x = date, y = actual), color = "black", size = 1.1) +
+  geom_line(data = df_fore, aes(x = date, y = arima), color = "blue", linetype = "dashed") +
+  geom_line(data = df_fore, aes(x = date, y = ets), color = "red", linetype = "dashed") +
+  labs(title = "Forecast vs Actual (last period)", x = "Month", y = "Sales") +
+  theme_minimal()
+ggsave("forecast_vs_actual.png", p_fore, width = 10, height = 5)
+cat("Saved forecast vs actual plot as forecast_vs_actual.png\n")
+
+# Choose better model by RMSE
+rmse_arima <- sqrt(mean((df_fore$arima - df_fore$actual)^2, na.rm = TRUE))
+rmse_ets   <- sqrt(mean((df_fore$ets - df_fore$actual)^2, na.rm = TRUE))
+cat(sprintf("\nRMSE ARIMA: %.2f | RMSE ETS: %.2f\n", rmse_arima, rmse_ets))
+
+# -----------------------------
+# 7. Inventory stocking recommendations
+# -----------------------------
+cat("\n====== Inventory Recommendations ======\n")
+cat("1) Use monthly forecasts (best model) to plan replenishment cycles — reorder points should consider lead time + safety stock.\n")
+cat("2) For SKUs in the top-20% of sales (Pareto), maintain higher safety stock and faster replenishment cadence.\n")
+cat("3) Categories showing strong seasonality: increase inventory ahead of rising season (use STL seasonal indices from decomposition).\n")
+cat("4) SKUs with high variability (high coefficient of variation) -> lower base-stock and consider vendor-managed inventory or JIT.\n")
+cat("5) Use correlation analysis: if discounts strongly increase sales, coordinate promotion inventory in advance; price-sensitive SKUs need buffer stock.\n")
+cat("6) Region-level differences: allocate stock regionally based on historical region sales share to reduce shipping times.\n")
+cat("7) Regularly retrain forecasting models monthly to incorporate recent trend shifts and promotion effects.\n")
+cat("8) Implement automated replenishment for top SKUs, with manual review for 'Other' long tail SKUs.\n")
+cat("======================================\n")
+
+# -----------------------------
+# Save summary tables to CSV
+# -----------------------------
+write_csv(sales_by_category, "sales_by_category.csv")
+write_csv(sales_by_region, "sales_by_region.csv")
+write_csv(ms %>% rename(month = ym), "sales_by_month.csv")
+write_csv(top10_skus, "top10_skus.csv")
+cat("Saved summary CSVs: sales_by_category.csv, sales_by_region.csv, sales_by_month.csv, top10_skus.csv\n")

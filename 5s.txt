@@ -1,0 +1,283 @@
+5s
+
+
+An agricultural research center wants to understand how soil and weather conditions
+affect crop yields to improve farming outcomes.
+1. Load the dataset. Summarize soil properties, weather patterns, and crop
+yields.
+2. Visualize the impact of rainfall and temperature on yield using scatterplots
+with trend lines.
+3. Use correlation analysis to determine which soil features are most influential.
+4. Build a multiple regression model to predict crop yield. Evaluate model
+accuracy.
+5. Create a heatmap showing interaction effects between soil nutrients and
+weather variables.
+6. Perform feature importance analysis using random forest and visualize
+variable contribution.
+7. Recommend farming strategies that could improve overall yield based on your
+EDA.
+
+
+################################################################################
+# crop_yield_analysis.R
+# EDA + regression + interaction heatmap + random-forest feature importance
+# for crop yield vs soil & weather
+#
+# Usage: put dataset CSV path into `file_path` below, then run.
+#
+# Expected columns (common names; script will try to auto-detect):
+#  - yield (crop yield)
+#  - rainfall, temperature (weather)
+#  - N, P, K, ph, organic_matter, (and/or other soil nutrient columns)
+#  - date (optional)
+################################################################################
+
+# Required packages (install if missing)
+required_pkgs <- c("tidyverse","lubridate","corrplot","pheatmap","randomForest",
+                   "caret","gridExtra","broom","scales")
+installed <- rownames(installed.packages())
+for(p in required_pkgs) if(!(p %in% installed)) install.packages(p, dependencies = TRUE)
+
+library(tidyverse)
+library(lubridate)
+library(corrplot)
+library(pheatmap)
+library(randomForest)
+library(caret)
+library(gridExtra)
+library(broom)
+library(scales)
+
+# ---------------------------
+# SETTINGS
+# ---------------------------
+file_path <- "crop_yield_data.csv"   # <-- change to your CSV file path
+output_dir <- "crop_yield_outputs"
+dir.create(output_dir, showWarnings = FALSE)
+
+# ---------------------------
+# 1. LOAD & CLEAN
+# ---------------------------
+df_raw <- read_csv(file_path, guess_max = 20000)
+cat("Loaded", nrow(df_raw), "rows and", ncol(df_raw), "columns\n")
+glimpse(df_raw)
+
+# normalize column names
+names(df_raw) <- tolower(gsub("\\s+","_", names(df_raw)))
+
+# attempt to auto-detect important columns
+col_names <- names(df_raw)
+yield_col <- intersect(col_names, c("yield","crop_yield","production","production_kg")) %>% first()
+rain_col  <- intersect(col_names, c("rainfall","precipitation","rain_mm")) %>% first()
+temp_col  <- intersect(col_names, c("temperature","temp","avg_temp")) %>% first()
+date_col  <- intersect(col_names, c("date","datetime","timestamp")) %>% first()
+
+# detect soil nutrient columns (common)
+soil_candidates <- c("n","nitrogen","p","phosphorus","k","potassium","ph","organic_matter","oc","organic_carbon")
+soil_cols <- intersect(col_names, soil_candidates)
+
+# if some nutrients have different names, also pick numeric columns that look like soil variables by heuristic
+if(length(soil_cols) < 3) {
+  # choose numeric columns not equal to yield/temp/rain/date
+  numeric_cols <- col_names[sapply(df_raw, is.numeric)]
+  soil_cols <- setdiff(numeric_cols, c(yield_col, rain_col, temp_col))
+  # limit to plausible number (first 8)
+  soil_cols <- soil_cols[1:min(length(soil_cols),8)]
+}
+
+cat("Detected columns:\n")
+cat(" yield:", yield_col, "\n")
+cat(" rainfall:", rain_col, "\n")
+cat(" temperature:", temp_col, "\n")
+cat(" soil columns (candidates):", paste(soil_cols, collapse = ", "), "\n")
+
+# Ensure required columns exist
+if(is.null(yield_col)) stop("No yield column detected. Rename your yield column to 'yield' or 'crop_yield' etc.")
+# Make working df
+df <- df_raw %>% rename(yield = !!yield_col)
+if(!is.null(rain_col)) df <- df %>% rename(rainfall = !!rain_col)
+if(!is.null(temp_col)) df <- df %>% rename(temperature = !!temp_col)
+if(!is.null(date_col)) df <- df %>% mutate(.date = parse_date_time(as.character(.data[[date_col]]),
+                                                                    orders = c("Y-m-d H:M:S","Y-m-d","d/m/Y","Ymd")))
+
+# Select the columns of interest
+selected_cols <- c("yield",
+                   if("rainfall" %in% names(df)) "rainfall" else NULL,
+                   if("temperature" %in% names(df)) "temperature" else NULL,
+                   soil_cols)
+selected_cols <- intersect(selected_cols, names(df))
+df_sel <- df %>% select(all_of(selected_cols), any_of(".date"))
+
+# Basic missingness and summary
+cat("\nColumn-wise missingness:\n")
+print(colSums(is.na(df_sel)))
+cat("\nSummary statistics:\n")
+print(summary(df_sel))
+
+# Handle missing values:
+# Strategy:
+# - For soil variables: impute column median
+# - For weather: if short gaps, impute median; if many missing, keep NA and warn
+soil_impute_cols <- intersect(soil_cols, names(df_sel))
+for(cn in soil_impute_cols){
+  med <- median(df_sel[[cn]], na.rm = TRUE)
+  df_sel[[cn]][is.na(df_sel[[cn]])] <- med
+}
+
+if("rainfall" %in% names(df_sel)){
+  df_sel$rainfall[is.na(df_sel$rainfall)] <- median(df_sel$rainfall, na.rm = TRUE)
+}
+if("temperature" %in% names(df_sel)){
+  df_sel$temperature[is.na(df_sel$temperature)] <- median(df_sel$temperature, na.rm = TRUE)
+}
+
+# Remove unrealistic yields or zeros (if appropriate)
+df_sel <- df_sel %>% filter(!is.na(yield))
+# optionally remove yields <= 0
+df_sel <- df_sel %>% filter(yield > 0)
+
+# Save cleaned snapshot
+write_csv(df_sel, file.path(output_dir, "cleaned_crop_yield.csv"))
+
+# ---------------------------
+# 2. VISUALIZE RAINFALL & TEMP IMPACT ON YIELD (scatter + trend)
+# ---------------------------
+plots <- list()
+if("rainfall" %in% names(df_sel)){
+  p_rain <- ggplot(df_sel, aes(x = rainfall, y = yield)) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(method = "lm", se = TRUE, color = "blue") +
+    geom_smooth(method = "loess", se = FALSE, color = "red", linetype = "dashed") +
+    labs(title = "Yield vs Rainfall", x = "Rainfall", y = "Yield") +
+    theme_minimal()
+  ggsave(file.path(output_dir, "yield_vs_rainfall.png"), p_rain, width = 7, height = 5)
+  plots$rain <- p_rain
+}
+
+if("temperature" %in% names(df_sel)){
+  p_temp <- ggplot(df_sel, aes(x = temperature, y = yield)) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(method = "lm", se = TRUE, color = "blue") +
+    geom_smooth(method = "loess", se = FALSE, color = "red", linetype = "dashed") +
+    labs(title = "Yield vs Temperature", x = "Temperature", y = "Yield") +
+    theme_minimal()
+  ggsave(file.path(output_dir, "yield_vs_temperature.png"), p_temp, width = 7, height = 5)
+  plots$temp <- p_temp
+}
+
+# ---------------------------
+# 3. CORRELATION ANALYSIS: soil features influence
+# ---------------------------
+# compute correlation matrix among soil features and yield
+corr_cols <- c("yield", soil_impute_cols, intersect(c("rainfall","temperature"), names(df_sel)))
+corr_df <- df_sel %>% select(all_of(corr_cols))
+corr_mat <- cor(corr_df, use = "pairwise.complete.obs")
+png(file.path(output_dir, "correlation_matrix.png"), width = 900, height = 800)
+corrplot::corrplot(corr_mat, method = "color", type = "upper", tl.cex = 0.8, addCoef.col = "black", number.cex = 0.6)
+dev.off()
+write.csv(corr_mat, file.path(output_dir, "correlation_matrix.csv"), row.names = TRUE)
+
+# Print soil->yield correlations
+soil_yield_corr <- sort(abs(corr_mat["yield", soil_impute_cols]), decreasing = TRUE)
+cat("\nAbsolute correlations between soil features and yield (descending):\n")
+print(soil_yield_corr)
+
+# ---------------------------
+# 4. MULTIPLE REGRESSION to predict yield
+# ---------------------------
+# Prepare formula: yield ~ soil_vars + rainfall + temperature
+predictor_vars <- c(soil_impute_cols, intersect(c("rainfall","temperature"), names(df_sel)))
+form <- as.formula(paste("yield ~", paste(predictor_vars, collapse = " + ")))
+cat("\nRegression formula:", deparse(form), "\n")
+
+# train/test split
+set.seed(123)
+train_idx <- createDataPartition(df_sel$yield, p = 0.75, list = FALSE)
+train <- df_sel[train_idx, ]
+test  <- df_sel[-train_idx, ]
+
+lm_fit <- lm(form, data = train)
+cat("\nLinear model summary:\n")
+print(summary(lm_fit))
+# diagnostics: RMSE, R2 on test
+test$pred_lm <- predict(lm_fit, newdata = test)
+lm_rmse <- sqrt(mean((test$yield - test$pred_lm)^2, na.rm = TRUE))
+lm_r2   <- cor(test$yield, test$pred_lm, use = "complete.obs")^2
+cat(sprintf("\nLinear model test RMSE: %.4f | R2: %.4f\n", lm_rmse, lm_r2))
+
+# Save regression coefficients
+write.csv(tidy(lm_fit), file.path(output_dir, "lm_coefficients.csv"), row.names = FALSE)
+
+# ---------------------------
+# 5. INTERACTION HEATMAP (soil nutrients x weather variables)
+#    For each soil s and weather w compute correlation of (s*w) with yield:
+#    This gives an indication of which soil-weather interactions most strongly relate to yield.
+# ---------------------------
+weather_vars <- intersect(c("rainfall","temperature"), names(df_sel))
+interactions <- matrix(NA, nrow = length(soil_impute_cols), ncol = length(weather_vars),
+                       dimnames = list(soil_impute_cols, weather_vars))
+for(i in seq_along(soil_impute_cols)){
+  for(j in seq_along(weather_vars)){
+    s <- soil_impute_cols[i]
+    w <- weather_vars[j]
+    prod_var <- df_sel[[s]] * df_sel[[w]]
+    interactions[i,j] <- cor(prod_var, df_sel$yield, use = "pairwise.complete.obs")
+  }
+}
+# plot heatmap
+png(file.path(output_dir,"soil_weather_interaction_heatmap.png"), width=900, height=700)
+pheatmap::pheatmap(interactions, cluster_rows = TRUE, cluster_cols = TRUE,
+                   main = "Correlations of (soil * weather) with Yield (interaction effect)")
+dev.off()
+write.csv(interactions, file.path(output_dir, "soil_weather_interaction_correlations.csv"))
+
+# ---------------------------
+# 6. RANDOM FOREST: feature importance
+# ---------------------------
+# Prepare data for RF: remove NA and keep predictors
+rf_vars <- c("yield", predictor_vars)
+rf_df <- df_sel %>% select(all_of(rf_vars)) %>% drop_na()
+
+set.seed(42)
+rf_fit <- randomForest(yield ~ ., data = rf_df, importance = TRUE, ntree = 500)
+print(rf_fit)
+# variable importance
+imp <- importance(rf_fit)
+imp_df <- data.frame(Variable = rownames(imp), IncMSE = imp[,"%IncMSE"], IncNodePurity = imp[,"IncNodePurity"])
+imp_df <- imp_df %>% arrange(desc(IncMSE))
+write.csv(imp_df, file.path(output_dir,"rf_variable_importance.csv"), row.names = FALSE)
+
+# Plot importance (IncMSE)
+p_imp <- ggplot(imp_df, aes(x = reorder(Variable, IncMSE), y = IncMSE)) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  labs(title = "Random Forest Variable Importance (%IncMSE)", x = "", y = "%IncMSE") + theme_minimal()
+ggsave(file.path(output_dir,"rf_variable_importance.png"), p_imp, width = 7, height = 5)
+
+# Partial dependence (optional top variables)
+top_vars <- imp_df$Variable[1:min(4, nrow(imp_df))]
+for(v in top_vars){
+  png(file.path(output_dir, paste0("partial_dependence_", v, ".png")), width=700, height=500)
+  partialPlot(rf_fit, pred.data = rf_df, x.var = v, main = paste("Partial dependence:", v))
+  dev.off()
+}
+
+# ---------------------------
+# 7. RECOMMENDATIONS based on findings
+# ---------------------------
+cat("\n\n================ RECOMMENDATIONS ================\n")
+# Use correlation & RF importance to craft recommendations
+cat("1) Prioritize management of top influencing factors (from RF importance):\n")
+print(imp_df[1:6, ])
+cat("\n2) If a soil nutrient shows strong positive correlation with yield, recommend targeted fertilization or soil amendment.\n")
+cat("3) If rainfall-temperature interactions show strong influence, recommend altering planting dates or irrigation to capitalize on favorable windows.\n")
+cat("4) For nutrients with low variability but high importance, consider soil testing & balanced fertilizer application maps (precision farming).\n")
+cat("5) Use RF model predictions to flag low-yield risk plots and schedule field visits or soil tests.\n")
+cat("6) For sensors/factors with strong negative interactions, investigate underlying causes (e.g., waterlogging, salinity) and remediate.\n")
+cat("7) Build a monitoring dashboard (streaming data + the RF model) to enable early interventions.\n")
+cat("=================================================\n")
+
+# Save key results
+ggsave(file.path(output_dir,"yield_vs_rainfall_and_temp_combined.png"),
+       gridExtra::arrangeGrob(plots$rain, plots$temp, ncol = 2), width = 14, height = 6, limitsize = FALSE)
+
+cat("\nAll outputs saved to folder:", output_dir, "\n")

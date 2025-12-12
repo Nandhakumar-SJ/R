@@ -1,0 +1,135 @@
+7s
+
+
+A factory records thousands of sensor readings. Engineers want clean data for
+quality analysis.
+1. Import the dataset and filter rows where any sensor value is missing.
+Compare before/after dimensions.
+2. Remove columns (variables) with more than 20% missing values. Provide
+justification.
+3. Use dplyr::filter() to extract only products with high error rates or abnormal
+sensor readings based on threshold.
+4. Perform outlier detection using:
+o Z-score
+o IQR method
+Compare removed outliers.
+
+5. Visualize outliers using boxplots for each sensor.
+6. Plot a cleaned scatterplot of two key sensors and observe operational
+behavior.
+
+
+
+# -----------------------------------------------------------
+# 1. Import dataset & remove rows with ANY missing sensor values
+# -----------------------------------------------------------
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+data <- read.csv("factory_sensors.csv")
+
+cat("Before filtering missing:", nrow(data), "rows\n")
+
+# Remove rows where ANY sensor reading is NA
+clean1 <- data %>% drop_na()
+
+cat("After filtering missing:", nrow(clean1), "rows\n")
+
+
+# -----------------------------------------------------------
+# 2. Remove columns with >20% missing values
+# -----------------------------------------------------------
+
+missing_percent <- sapply(data, function(x) mean(is.na(x)) * 100)
+print(missing_percent)
+
+cols_to_drop <- names(missing_percent[missing_percent > 20])
+
+cat("Columns removed (>20% NA):\n")
+print(cols_to_drop)
+
+clean2 <- clean1 %>% select(-all_of(cols_to_drop))
+
+
+# -----------------------------------------------------------
+# 3. Filter products with high error rate OR abnormal sensor values
+# -----------------------------------------------------------
+
+# Example threshold values – adjust per dataset
+error_threshold <- 0.10
+sensor_threshold <- 200
+
+clean_high_error <- clean2 %>%
+  filter(error_rate > error_threshold |
+           sensor1 > sensor_threshold |
+           sensor2 > sensor_threshold)
+
+cat("Abnormal records:", nrow(clean_high_error), "\n")
+
+
+# -----------------------------------------------------------
+# 4. Outlier detection using Z-score and IQR methods
+# -----------------------------------------------------------
+
+sensor_cols <- grep("sensor", names(clean2), value = TRUE)
+
+# ---- Z-SCORE METHOD ----
+z_outliers <- list()
+
+for (col in sensor_cols) {
+  z <- scale(clean2[[col]])
+  z_outliers[[col]] <- clean2[abs(z) > 3, ]
+}
+
+cat("Z-score outliers detected:\n")
+sapply(z_outliers, nrow)
+
+# ---- IQR METHOD ----
+iqr_outliers <- list()
+
+for (col in sensor_cols) {
+  Q1 <- quantile(clean2[[col]], 0.25)
+  Q3 <- quantile(clean2[[col]], 0.75)
+  IQR_val <- Q3 - Q1
+  lower <- Q1 - 1.5 * IQR_val
+  upper <- Q3 + 1.5 * IQR_val
+  
+  iqr_outliers[[col]] <- clean2[clean2[[col]] < lower | clean2[[col]] > upper, ]
+}
+
+cat("IQR outliers detected:\n")
+sapply(iqr_outliers, nrow)
+
+
+# -----------------------------------------------------------
+# 5. Boxplots for each sensor variable (to visualize outliers)
+# -----------------------------------------------------------
+
+for (col in sensor_cols) {
+  print(
+    ggplot(clean2, aes_string(y = col)) +
+      geom_boxplot(fill = "skyblue") +
+      labs(title = paste("Boxplot of", col))
+  )
+}
+
+
+# -----------------------------------------------------------
+# 6. Scatterplot of two key sensors (cleaned dataset)
+# -----------------------------------------------------------
+
+if (length(sensor_cols) >= 2) {
+  ggplot(clean2, aes_string(x = sensor_cols[1], y = sensor_cols[2])) +
+    geom_point(alpha = 0.6, color = "blue") +
+    labs(
+      title = paste("Cleaned Scatterplot of", sensor_cols[1], "vs", sensor_cols[2]),
+      x = sensor_cols[1],
+      y = sensor_cols[2]
+    ) +
+    theme_minimal()
+} else {
+  cat("Not enough sensor columns for scatterplot.\n")
+}
+

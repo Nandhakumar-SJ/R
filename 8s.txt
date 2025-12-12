@@ -1,0 +1,123 @@
+8s
+
+An e-commerce platform wants to clean transaction data before building fraud
+models.
+1. Filter all transactions above the 95th percentile and examine if they are
+potential fraud.
+2. Remove rows where age, transaction amount, or device info is missing.
+3. Extract only transactions occurring during night hours (1 AM–5 AM) and
+visualize frequency.
+4. Use IQR to detect unusually high-value purchases; visualize using ggplot2
+boxplots.
+5. Create bar charts comparing fraud cases across device types.
+6. Generate a density plot for transaction amounts (clean vs. unclean data).
+
+
+# --------------------------------------------------------------
+# Load libraries
+# --------------------------------------------------------------
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+
+# --------------------------------------------------------------
+# Load dataset
+# --------------------------------------------------------------
+data <- read.csv("transactions.csv")
+
+# Make sure timestamp is proper datetime
+data$timestamp <- ymd_hms(data$timestamp)
+
+# --------------------------------------------------------------
+# 1. Filter transactions above 95th percentile (possible fraud)
+# --------------------------------------------------------------
+p95 <- quantile(data$transaction_amount, 0.95, na.rm = TRUE)
+
+high_value_tx <- data %>% 
+  filter(transaction_amount > p95)
+
+cat("Transactions above 95th percentile: ", nrow(high_value_tx), "\n")
+head(high_value_tx)
+
+# --------------------------------------------------------------
+# 2. Remove rows where age, amount, or device info is missing
+# --------------------------------------------------------------
+clean_data <- data %>% 
+  filter(
+    !is.na(age),
+    !is.na(transaction_amount),
+    !is.na(device_type)
+  )
+
+cat("Before cleaning:", nrow(data), "rows\n")
+cat("After cleaning :", nrow(clean_data), "rows\n")
+
+# --------------------------------------------------------------
+# 3. Extract night-time transactions (1 AM – 5 AM)
+# --------------------------------------------------------------
+clean_data$hour <- hour(clean_data$timestamp)
+
+night_tx <- clean_data %>% 
+  filter(hour >= 1 & hour <= 5)
+
+# Visualization of night transactions
+ggplot(night_tx, aes(x = hour)) +
+  geom_bar(fill = "darkblue") +
+  labs(
+    title = "Frequency of Night-Time Transactions (1 AM – 5 AM)",
+    x = "Hour of Day",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------------------
+# 4. IQR Method for high-value outlier detection
+# --------------------------------------------------------------
+Q1 <- quantile(clean_data$transaction_amount, 0.25)
+Q3 <- quantile(clean_data$transaction_amount, 0.75)
+IQR_val <- Q3 - Q1
+
+lower <- Q1 - 1.5 * IQR_val
+upper <- Q3 + 1.5 * IQR_val
+
+iqr_outliers <- clean_data %>%
+  filter(transaction_amount < lower | transaction_amount > upper)
+
+cat("IQR Outliers:", nrow(iqr_outliers), "\n")
+
+# Boxplot for transaction amount outliers
+ggplot(clean_data, aes(y = transaction_amount)) +
+  geom_boxplot(fill = "orange") +
+  labs(
+    title = "Boxplot of Transaction Amount (IQR Outlier Detection)",
+    y = "Transaction Amount"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------------------
+# 5. Bar chart comparing fraud across device types
+# --------------------------------------------------------------
+ggplot(clean_data, aes(x = device_type, fill = as.factor(fraud_flag))) +
+  geom_bar(position = "dodge") +
+  labs(
+    title = "Fraud Cases by Device Type",
+    x = "Device Type",
+    fill = "Fraud Flag"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------------------
+# 6. Density plot for clean vs unclean transaction amounts
+# --------------------------------------------------------------
+ggplot() +
+  geom_density(data = data, aes(x = transaction_amount), 
+               color = "red", size = 1, alpha = 0.5) +
+  geom_density(data = clean_data, aes(x = transaction_amount), 
+               color = "blue", size = 1, alpha = 0.5) +
+  labs(
+    title = "Transaction Amount Density: Clean vs. Unclean Data",
+    x = "Transaction Amount",
+    y = "Density",
+    subtitle = "Red = Original | Blue = Cleaned"
+  ) +
+  theme_minimal()

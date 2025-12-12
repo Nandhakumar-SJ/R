@@ -1,0 +1,359 @@
+1
+
+
+A manufacturing company wants to improve the efficiency of its production line.
+Sensor data from various stages of the manufacturing process have been collected
+to predict product quality and detect anomalies early.
+1. Import the dataset in R and perform basic EDA: structure, summary statistics,
+missing values, and distribution of each sensor variable.
+2. Visualize correlations among all sensor values using a heatmap. Interpret
+which sensors appear redundant.
+3. Create boxplots for key sensors to identify abnormal readings. Comment on
+potential machine faults.
+4. Using PCA in R, reduce the dimensionality and visualize the first two principal
+components. What patterns do you observe?
+5. Build a clustering model (k-means) to group products based on sensor
+readings. Visualize clusters and interpret results for manufacturing quality.
+6. Construct time-series plots of sensor drift (if timestamps exist). Identify
+stability vs. failure periods.
+7. Propose suggestions for predictive maintenance based on your EDA findings.
+
+
+
+############################################################
+# manufacturing_eda.R
+# EDA + PCA + Clustering + Time-series diagnostics for
+# manufacturing sensor data (product quality / anomaly detection)
+#
+# Usage:
+#  - Put dataset CSV in working directory (or update path below)
+#  - The script will auto-detect: ID, timestamp, target/quality columns
+#  - It will treat remaining numeric columns as sensor readings
+#
+# Requires: tidyverse, lubridate, factoextra, cluster, corrplot, pheatmap, ggplot2, gridExtra
+# Install with: install.packages(c("tidyverse","lubridate","factoextra","cluster","corrplot","pheatmap","gridExtra"))
+############################################################
+
+library(tidyverse)
+library(lubridate)
+library(factoextra)
+library(cluster)
+library(corrplot)
+library(pheatmap)
+library(gridExtra)
+
+# ---------------------------
+# 0. Settings / File path
+# ---------------------------
+data_path <- "sensor_data.csv"   # <-- change to your filename
+# e.g. data_path <- "manufacturing_sensors.csv"
+
+# ---------------------------
+# 1. Import dataset & basic EDA
+# ---------------------------
+df_raw <- read_csv(data_path, guess_max = 10000)
+
+cat("\n---- Dataset loaded ----\n")
+cat("Rows:", nrow(df_raw), " Columns:", ncol(df_raw), "\n\n")
+cat("Column names:\n")
+print(colnames(df_raw))
+
+cat("\nStructure:\n")
+str(df_raw)
+
+cat("\nSummary (first 10 columns):\n")
+print(summary(df_raw[, seq_len(min(10, ncol(df_raw)))]))
+
+# Identify potential timestamp column (common names)
+ts_candidates <- c("timestamp","time","date","datetime","ts")
+ts_col <- intersect(tolower(names(df_raw)), ts_candidates) %>% first()
+
+# More flexible detection: find a POSIX/Date-like column by type or parsing success
+if(is.null(ts_col)) {
+  # Try to detect a column with many parseable datetimes
+  parse_scores <- sapply(names(df_raw), function(cn) {
+    x <- df_raw[[cn]]
+    if(is.character(x) || is.factor(x)) {
+      parsed <- lubridate::parse_date_time(as.character(x), orders = c(
+        "Ymd HMS","Y-m-d H:M:S","d/m/Y H:M","Ymd","Y-m-d","d/m/Y"
+      ), quiet = TRUE)
+      mean(!is.na(parsed))
+    } else {
+      0
+    }
+  })
+  if(max(parse_scores, na.rm = TRUE) > 0.6) {
+    ts_col <- names(parse_scores)[which.max(parse_scores)]
+    cat("\nAuto-detected timestamp-like column:", ts_col, "\n")
+    # convert it
+    df_raw[[ts_col]] <- parse_date_time(as.character(df_raw[[ts_col]]),
+                                        orders = c("Ymd HMS","Y-m-d H:M:S","d/m/Y H:M","Ymd","Y-m-d","d/m/Y"),
+                                        quiet = TRUE)
+  } else {
+    cat("\nNo clear timestamp column detected automatically.\n")
+    ts_col <- NULL
+  }
+} else {
+  cat("\nFound timestamp column by common name:", ts_col, "\n")
+  # try to parse it
+  df_raw[[ts_col]] <- parse_date_time(as.character(df_raw[[ts_col]]),
+                                      orders = c("Ymd HMS","Y-m-d H:M:S","d/m/Y H:M","Ymd","Y-m-d","d/m/Y"),
+                                      quiet = TRUE)
+}
+
+# Identify numeric sensor columns:
+# Exclude obvious id/label columns (common names)
+exclude_candidates <- c("id","product_id","product","quality","label","target","class")
+sensor_cols <- df_raw %>%
+  select_if(is.numeric) %>%
+  select(-one_of(intersect(names(df_raw), exclude_candidates))) %>%
+  names()
+
+# If no numeric columns found (or too many non-sensors), try heuristic: numeric columns with many unique values
+if(length(sensor_cols) == 0) {
+  # take numeric-like columns after coercion
+  num_guess <- names(df_raw)[sapply(df_raw, function(x) all(!is.na(as.numeric(as.character(x))), na.rm = TRUE))]
+  sensor_cols <- intersect(num_guess, names(df_raw))
+}
+
+cat("\nDetected numeric columns (candidate sensors):\n")
+print(sensor_cols)
+
+# If user has an explicit quality column (e.g., 'quality' or 'defect'), keep aside
+quality_col <- intersect(tolower(names(df_raw)), c("quality","defect","is_defective","label","target","class")) %>% first()
+if(!is.null(quality_col)) cat("\nDetected quality column:", quality_col, "\n")
+
+# Create working dataframe with sensors only
+df_sensors <- df_raw %>% select(all_of(sensor_cols))
+
+# Basic summary & missingness
+cat("\n--- Basic sensor summary ---\n")
+print(sapply(df_sensors, function(x) c(mean = mean(x, na.rm = TRUE),
+                                       sd = sd(x, na.rm = TRUE),
+                                       min = min(x, na.rm = TRUE),
+                                       max = max(x, na.rm = TRUE),
+                                       missing = sum(is.na(x)))) )
+
+cat("\nMissing values per column:\n")
+print(colSums(is.na(df_sensors)))
+
+# Distribution plots for each sensor (save to files)
+dir.create("eda_plots", showWarnings = FALSE)
+for(col in names(df_sensors)) {
+  p <- ggplot(df_raw, aes_string(x = col)) +
+    geom_histogram(bins = 60, fill = "steelblue", alpha = 0.8, color = "white") +
+    ggtitle(paste("Distribution:", col)) +
+    theme_minimal()
+  ggsave(filename = paste0("eda_plots/hist_", col, ".png"), plot = p, width = 6, height = 4)
+}
+
+cat("\nHistogram PNGs saved to ./eda_plots/\n")
+
+# ---------------------------
+# 2. Correlation heatmap
+# ---------------------------
+# compute correlation matrix (pairwise complete.obs)
+cor_mat <- cor(df_sensors, use = "pairwise.complete.obs")
+cat("\nCorrelation matrix (first 6 rows):\n")
+print(round(cor_mat[1:min(6,nrow(cor_mat)), , drop=FALSE],2))
+
+# Pretty correlation plot
+png("eda_plots/correlation_heatmap.png", width = 1200, height = 1000)
+corrplot::corrplot(cor_mat, method = "color", type = "upper",
+                   tl.cex = 0.8, number.cex = 0.7,
+                   addCoef.col = "black", mar = c(0,0,1,0))
+dev.off()
+cat("Correlation heatmap saved to eda_plots/correlation_heatmap.png\n")
+
+# pheatmap with clustering
+pheatmap::pheatmap(cor_mat, filename = "eda_plots/pheatmap_corr.png", main = "Sensors Correlation")
+cat("Clustered correlation heatmap saved to eda_plots/pheatmap_corr.png\n")
+
+# Interpretation hint:
+# Look for strongly correlated pairs (abs(corr) > 0.9): these sensors may be redundant.
+high_corr_pairs <- which(abs(cor_mat) > 0.9 & abs(cor_mat) < 1, arr.ind = TRUE)
+if(nrow(high_corr_pairs) > 0) {
+  cat("\nHighly correlated sensor pairs (abs > 0.9):\n")
+  for(i in seq_len(nrow(high_corr_pairs))) {
+    r <- high_corr_pairs[i, ]
+    cat(rownames(cor_mat)[r[1]], "<--->", colnames(cor_mat)[r[2]], ":", cor_mat[r[1], r[2]], "\n")
+  }
+} else {
+  cat("\nNo sensor pairs with absolute correlation > 0.9 detected.\n")
+}
+
+# ---------------------------
+# 3. Boxplots for key sensors
+# ---------------------------
+# choose top sensors by variance (for visualization)
+var_vals <- apply(df_sensors, 2, var, na.rm = TRUE)
+top_sensors <- names(sort(var_vals, decreasing = TRUE))[1:min(6, length(var_vals))]
+cat("\nTop sensors by variance to inspect with boxplots:\n")
+print(top_sensors)
+
+# create boxplots and save
+boxplots <- list()
+for(col in top_sensors) {
+  p <- ggplot(df_raw, aes_string(y = col)) +
+    geom_boxplot(fill = "tomato", outlier.colour = "blue", outlier.shape = 1) +
+    ggtitle(paste("Boxplot:", col)) + theme_minimal()
+  boxplots[[col]] <- p
+  ggsave(filename = paste0("eda_plots/boxplot_", col, ".png"), plot = p, width = 5, height = 4)
+}
+cat("Boxplots saved to eda_plots/ (check outliers visually)\n")
+
+# Interpretation hint (to read after viewing boxplots):
+cat("\nBoxplot interpretation template:\n")
+cat(" - Sensors with many extreme outliers may indicate intermittent sensor faults or transient process anomalies.\n")
+cat(" - If outliers are only on the high side and correspond to specific timestamps, check that machine/stage around those timestamps.\n")
+
+# ---------------------------
+# 4. PCA (scale data), visualize first 2 PCs
+# ---------------------------
+# Prepare data for PCA: drop rows with too many missing sensors; impute remaining NA by column median
+na_counts <- rowSums(is.na(df_sensors))
+keep_rows <- which(na_counts <= (ncol(df_sensors) * 0.3))  # drop rows missing >30% sensors
+df_pca_input <- df_sensors[keep_rows, , drop = FALSE]
+
+# Impute column medians
+medians <- apply(df_pca_input, 2, median, na.rm = TRUE)
+for(j in seq_along(medians)) {
+  coln <- names(medians)[j]
+  df_pca_input[[coln]][is.na(df_pca_input[[coln]])] <- medians[j]
+}
+
+# scale
+df_pca_scaled <- scale(df_pca_input)
+
+# run PCA
+pca_res <- prcomp(df_pca_scaled, center = TRUE, scale. = FALSE)
+cat("\nPCA: Proportion of variance explained (first 10 PCs):\n")
+print(summary(pca_res)$importance[2, 1:min(10, length(pca_res$sdev))])
+
+# Scree plot and PC1 vs PC2
+png("eda_plots/pca_scree.png", width = 800, height = 600)
+plot(pca_res, type = "l", main = "PCA Scree Plot")
+dev.off()
+cat("PCA scree plot saved to eda_plots/pca_scree.png\n")
+
+# PC1 vs PC2 scatter (color by optional quality label if exists)
+pc_df <- as.data.frame(pca_res$x[,1:2])
+names(pc_df) <- c("PC1","PC2")
+# attach quality if present
+if(!is.null(quality_col) && quality_col %in% names(df_raw)) {
+  pc_df[[quality_col]] <- df_raw[[quality_col]][keep_rows]
+}
+png("eda_plots/pca_pc1_pc2.png", width = 800, height = 600)
+if(!is.null(quality_col) && quality_col %in% names(df_raw)) {
+  ggplot(pc_df, aes(x = PC1, y = PC2, color = as.factor(get(quality_col)))) +
+    geom_point(alpha = 0.7) + ggtitle("PCA PC1 vs PC2 (colored by quality)") + theme_minimal() -> p
+} else {
+  ggplot(pc_df, aes(x = PC1, y = PC2)) + geom_point(alpha = 0.6) +
+    ggtitle("PCA PC1 vs PC2") + theme_minimal() -> p
+}
+print(p)
+dev.off()
+cat("PCA PC1 vs PC2 plot saved to eda_plots/pca_pc1_pc2.png\n")
+
+cat("\nPCA interpretation guide:\n")
+cat(" - Check clustering or separation by PC1/PC2: clusters may indicate distinct operating modes or defective vs good products.\n")
+cat(" - Loadings (pca_res$rotation) show which sensors drive each PC. Sensors with high absolute loadings on the same PC are related.\n")
+# print top loadings for PC1
+loadings <- pca_res$rotation
+cat("\nTop absolute loadings for PC1:\n")
+print(sort(abs(loadings[,1]), decreasing = TRUE)[1:10])
+
+# ---------------------------
+# 5. K-means clustering (on PCA-reduced data or scaled sensors)
+# ---------------------------
+# Choose input for clustering: first k PCs that explain ~80% variance OR scaled sensors
+var_explained <- cumsum(pca_res$sdev^2 / sum(pca_res$sdev^2))
+k_pc <- which(var_explained >= 0.80)[1]
+if(is.na(k_pc)) k_pc <- 2
+cat("\nUsing first", k_pc, "PCs for clustering (covering", round(var_explained[k_pc]*100,1), "% variance)\n")
+clust_input <- pca_res$x[, 1:k_pc]
+
+# Choose k using elbow method (up to 8)
+wss <- map_dbl(1:8, function(k) { kmeans(clust_input, centers = k, nstart = 20)$tot.withinss })
+png("eda_plots/kmeans_elbow.png", width = 800, height = 600)
+plot(1:8, wss, type = "b", pch = 19, frame = FALSE, xlab = "Number of clusters K", ylab = "Total within-clusters sum of squares")
+dev.off()
+cat("K-means elbow plot saved to eda_plots/kmeans_elbow.png\n")
+
+# default k: choose k corresponding to elbow heuristically; use 3 if ambiguous
+k <- 3
+cat("Running k-means with k =", k, "\n")
+set.seed(123)
+km_res <- kmeans(clust_input, centers = k, nstart = 50)
+
+# attach cluster labels to PC_df for plotting
+pc_df$cluster <- factor(km_res$cluster)
+
+png("eda_plots/pc_clusters.png", width = 800, height = 600)
+ggplot(pc_df, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(alpha = 0.7) +
+  labs(title = paste("K-means clusters (k =", k, ") on PC1-PC2")) + theme_minimal()
+dev.off()
+cat("K-means cluster plot saved to eda_plots/pc_clusters.png\n")
+
+# Cluster summaries in sensor space: cluster centroids (inverse transform approx)
+# compute mean sensor values per cluster (map keep_rows indices)
+cluster_assignments <- rep(NA, nrow(df_sensors)); cluster_assignments[keep_rows] <- km_res$cluster
+cluster_summary <- df_sensors %>%
+  mutate(cluster = cluster_assignments) %>%
+  filter(!is.na(cluster)) %>%
+  group_by(cluster) %>%
+  summarise_all(list(mean = ~mean(. , na.rm = TRUE))) %>%
+  ungroup()
+
+cat("\nCluster summary (mean sensor values per cluster):\n")
+print(cluster_summary)
+
+cat("\nClustering interpretation template:\n")
+cat(" - Compare cluster centroids: clusters with extreme sensor means likely correspond to anomalies or failing equipment.\n")
+cat(" - If one cluster has consistently higher readings on fault-related sensors, flag that cluster for inspection.\n")
+
+# ---------------------------
+# 6. Time-series sensor drift analysis (if timestamp exists)
+# ---------------------------
+if(!is.null(ts_col) && ts_col %in% names(df_raw)) {
+  cat("\nTime-series detected. Plotting sensor drift for selected sensors.\n")
+  # make time-indexed DF
+  df_time <- df_raw %>% mutate(.timestamp = as.POSIXct(get(ts_col))) %>%
+    arrange(.timestamp)
+  # choose a few sensors to visualize (top_sensors from earlier)
+  sensors_to_plot <- top_sensors
+  library(grid)
+  pdf("eda_plots/sensor_drift_timeseries.pdf", width = 10, height = 7)
+  for(s in sensors_to_plot) {
+    p <- ggplot(df_time, aes(x = .timestamp, y = .data[[s]])) +
+      geom_line(alpha = 0.7) +
+      geom_smooth(method = "loess", se = FALSE, color = "red") +
+      labs(title = paste("Sensor drift:", s), x = "Time", y = s) + theme_minimal()
+    print(p)
+  }
+  dev.off()
+  cat("Time-series sensor drift plots saved to eda_plots/sensor_drift_timeseries.pdf\n")
+
+  cat("\nTime-series interpretation guide:\n")
+  cat(" - Look for slow trends (drift) indicating sensor degradation; look for sudden jumps indicating failures.\n  - Periods of high variance correspond to unstable operation or intermittent faults.\n")
+} else {
+  cat("\nNo timestamp column detected; skipping time-series drift analysis. If you have timestamps, name the column 'timestamp' or similar.\n")
+}
+
+# ---------------------------
+# 7. Suggestions for predictive maintenance
+# ---------------------------
+cat("\n================ SUGGESTIONS FOR PREDICTIVE MAINTENANCE ================\n")
+cat("1) Monitor sensors that are highly correlated: drop redundant sensors or build a composite KPI (principal component) for anomaly detection.\n")
+cat("2) Build real-time control limits per sensor (e.g., EWMA or exponentially weighted std) to detect drift faster than fixed thresholds.\n")
+cat("3) If clustering identifies a 'fault' cluster, create a classifier using labeled historical data to predict cluster membership from sensor streams.\n")
+cat("4) Set up alerts for sudden jumps in PC1/PC2 or crossing of k-means fault-cluster boundary.\n")
+cat("5) Schedule preventive maintenance when gradual drift is detected (trend crosses a warning band), not only on hard failures.\n")
+cat("6) Calibrate sensors that show consistent bias relative to others (using redundant sensors and PCA loadings).\n")
+cat("7) Ensure data quality: remove or impute missing values consistently; instrument health metadata (sensor age, last calibration) should be tracked.\n")
+cat("======================================================================\n")
+
+# End: print where results are stored
+cat("\nAll plots and outputs written to folder: eda_plots/\n")
+cat("Review: hist_*.png, boxplot_*.png, correlation_heatmap.png, pheatmap_corr.png,\n pca_scree.png, pca_pc1_pc2.png, kmeans_elbow.png, pc_clusters.png, sensor_drift_timeseries.pdf\n\n")

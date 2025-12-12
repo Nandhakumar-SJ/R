@@ -1,0 +1,135 @@
+2s
+
+An online marketplace experiences a rising number of fraudulent transactions. They
+want a data-driven approach to visualize user behavior and detect anomalies.
+1. Load the dataset in R and summarize transaction types, device types, and
+user patterns.
+2. Visualize the distribution of transaction amounts using histograms and detect
+unusual spikes.
+3. Create a bar chart comparing fraudulent vs. non-fraudulent transactions by
+payment method.
+4. Identify top 10 users with the highest fraud frequency using aggregation in R.
+5. Use logistic regression or simple decision trees to explore predictors of fraud.
+Visualize important features.
+6. Use ROC curves to compare model performance.
+7. Recommend preventive measures for fraud reduction based on your analysis.
+
+
+# ------------------------------
+# 1. Load & Summarize Dataset
+# ------------------------------
+
+library(tidyverse)
+library(caret)
+library(pROC)
+library(rpart)
+library(rpart.plot)
+
+df <- read.csv("fraud_data.csv")
+
+# Basic structure
+str(df)
+
+# Summary of key variables
+summary(df)
+
+# Summaries
+table(df$transaction_type)
+table(df$device_type)
+table(df$payment_method)
+table(df$is_fraud)
+
+# ------------------------------
+# 2. Histogram of Transaction Amounts
+# ------------------------------
+
+ggplot(df, aes(amount)) +
+    geom_histogram(bins = 50, fill = "steelblue") +
+    labs(title = "Transaction Amount Distribution",
+         x = "Amount", y = "Frequency")
+
+# ------------------------------
+# 3. Bar Chart: Fraud vs Non-fraud by Payment Method
+# ------------------------------
+
+ggplot(df, aes(payment_method, fill = as.factor(is_fraud))) +
+    geom_bar(position = "dodge") +
+    labs(title = "Fraud vs Non-Fraud by Payment Method",
+         fill = "Fraud (1=yes)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# ------------------------------
+# 4. Top 10 Users with Highest Fraud Frequency
+# ------------------------------
+
+top_fraud_users <- df %>%
+    filter(is_fraud == 1) %>%
+    group_by(user_id) %>%
+    summarise(fraud_count = n()) %>%
+    arrange(desc(fraud_count)) %>%
+    slice(1:10)
+
+print(top_fraud_users)
+
+# ------------------------------
+# 5. Logistic Regression & Decision Tree
+# ------------------------------
+
+# Select numeric predictors
+df_model <- df %>%
+    mutate(is_fraud = factor(is_fraud)) %>%
+    select(is_fraud, amount, device_type, payment_method, transaction_type)
+
+# Convert categorical to dummy variables
+dummies <- dummyVars(is_fraud ~ ., data = df_model)
+X <- data.frame(predict(dummies, df_model))
+y <- df_model$is_fraud
+
+# Train/Test split
+set.seed(123)
+train_idx <- createDataPartition(y, p = 0.7, list = FALSE)
+train_X <- X[train_idx,]
+test_X  <- X[-train_idx,]
+train_y <- y[train_idx]
+test_y  <- y[-train_idx]
+
+# Logistic regression
+log_model <- glm(train_y ~ ., data = train_X, family = "binomial")
+summary(log_model)
+
+# Decision tree
+tree_model <- rpart(train_y ~ ., data = train_X, method = "class")
+rpart.plot(tree_model)
+
+# ------------------------------
+# 6. ROC Curve Comparisons
+# ------------------------------
+
+# Logistic regression prediction
+log_pred <- predict(log_model, test_X, type = "response")
+
+roc_log <- roc(test_y, log_pred)
+
+plot(roc_log, main = "ROC Curve - Logistic Regression")
+
+# Decision tree prediction
+tree_pred <- predict(tree_model, test_X, type = "prob")[,2]
+
+roc_tree <- roc(test_y, tree_pred)
+
+plot(roc_tree, col = "blue", add = TRUE)
+legend("bottomright", legend = c("Logistic Regression", "Decision Tree"),
+       col = c("black", "blue"), lwd = 2)
+
+# ------------------------------
+# 7. Recommendations based on EDA
+# ------------------------------
+
+cat("\n*** RECOMMENDATIONS ***\n")
+cat("1. Implement real-time monitoring for large transactions due to spikes detected.\n")
+cat("2. Payment methods showing high fraud rates need additional verification.\n")
+cat("3. Top fraud-heavy users should be flagged for manual review.\n")
+cat("4. Device type patterns indicate the need for device fingerprinting.\n")
+cat("5. Logistic regression and decision trees both identify important fraud predictors.\n")
+cat("6. Strengthen authentication for risky transaction types.\n")
+cat("7. Deploy anomaly detection using historical behaviour profiles.\n")

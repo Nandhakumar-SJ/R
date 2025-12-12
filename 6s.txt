@@ -1,0 +1,367 @@
+6s
+
+A financial analytics team wants to study high-frequency stock data for volatility,
+trend detection, and investment decision-making.
+1. Load the dataset and create OHLC (Open, High, Low, Close) summaries.
+2. Plot candlestick charts for selected stocks using quantmod.
+3. Compute technical indicators (SMA, EMA, RSI) and visualize them.
+4. Identify intraday volatility patterns across different stocks.
+5. Use time-series decomposition to identify trend, seasonality, and noise.
+6. Build an ARIMA or Prophet model to forecast short-term stock movement.
+
+7. Interpret your findings and discuss risks in using high-frequency data for
+investment.
+
+
+###############################################################################
+# highfreq_stock_analysis.R
+# High-frequency stock data: OHLC aggregation, indicators, volatility, forecasting
+#
+# Expected input: CSV with columns at least:
+#  - timestamp (ISO format or parseable)
+#  - ticker (stock symbol)
+#  - price (trade price) OR bid/ask/last
+#  - volume (trade size) [optional but strongly recommended]
+#
+# The script will:
+# 1) Aggregate raw trades/ticks into minute or hourly OHLCV
+# 2) Plot candlesticks (quantmod / plotly)
+# 3) Compute SMA, EMA, RSI and plot
+# 4) Analyze intraday volatility patterns
+# 5) Decompose series into trend/season/noise
+# 6) Forecast (ARIMA by default; Prophet optional)
+# 7) Print interpretation & risk notes
+###############################################################################
+
+# ---------------------------
+# Required packages
+# ---------------------------
+required <- c("tidyverse","lubridate","xts","quantmod","TTR","forecast","tseries","zoo","gridExtra","lubridate","scales","plotly")
+for(pk in required) if(!requireNamespace(pk, quietly = TRUE)) install.packages(pk)
+# Optional
+if(!requireNamespace("prophet", quietly = TRUE)) {
+  message("Package 'prophet' not installed. Install it if you want Prophet forecasts.")
+} else {
+  library(prophet)
+}
+
+library(tidyverse)
+library(lubridate)
+library(xts)
+library(quantmod)
+library(TTR)
+library(forecast)
+library(tseries)
+library(zoo)
+library(gridExtra)
+library(plotly)
+library(scales)
+
+# ---------------------------
+# Settings
+# ---------------------------
+file_path <- "highfreq_trades.csv"   # <-- change to your filepath
+output_dir <- "hf_outputs"
+dir.create(output_dir, showWarnings = FALSE)
+
+# Aggregation period: "mins" (e.g., 1) or "hours" (e.g., 1)
+agg_unit <- "mins"   # "mins" or "hours"
+agg_period <- 1      # integer number of units
+
+# Stocks to analyze (if NULL => analyze top N tickers)
+tickers_to_analyze <- NULL
+top_n_tickers <- 4
+
+# Forecast horizon (in aggregated periods, e.g., 60 minutes)
+forecast_h <- 60
+
+# ---------------------------
+# 0. Load raw data
+# ---------------------------
+cat("Loading data...\n")
+raw <- read_csv(file_path, guess_max = 30000)
+
+cat("Columns found:\n")
+print(names(raw))
+
+# Attempt to identify columns
+# common names: timestamp, time, datetime
+time_col <- intersect(names(raw), c("timestamp","time","datetime","date","trade_time")) %>% first()
+ticker_col <- intersect(names(raw), c("ticker","symbol","stock")) %>% first()
+price_col <- intersect(names(raw), c("price","last","trade_price")) %>% first()
+vol_col   <- intersect(names(raw), c("volume","size","qty")) %>% first()
+
+if(is.null(time_col) || is.null(price_col) || is.null(ticker_col)) {
+  stop("Couldn't auto-detect required columns (timestamp, ticker, price). Edit file or script to point to correct column names.")
+}
+
+# Parse timestamp
+raw[[time_col]] <- parse_date_time(as.character(raw[[time_col]]),
+                                   orders = c("Y-m-d H:M:S","Y-m-d H:M","Y/m/d H:M:S","Ymd HMS","Ymd_HMS","Y-m-dTH:M:SZ"),
+                                   tz = Sys.timezone())
+
+# Ensure price numeric
+raw[[price_col]] <- as.numeric(raw[[price_col]])
+if(!is.null(vol_col)) raw[[vol_col]] <- as.numeric(raw[[vol_col]])
+
+# Remove rows with missing essential values
+raw <- raw %>% filter(!is.na(.[[time_col]]), !is.na(.[[price_col]]), !is.na(.[[ticker_col]]))
+
+# Choose tickers to analyze
+if(is.null(tickers_to_analyze)) {
+  tickers_to_analyze <- raw %>% count(!!sym(ticker_col), sort = TRUE) %>% slice_head(n = top_n_tickers) %>% pull(!!sym(ticker_col))
+}
+cat("Tickers to analyze:", paste(tickers_to_analyze, collapse = ", "), "\n")
+
+# ---------------------------
+# 1. Aggregate raw ticks to OHLCV
+# ---------------------------
+cat("Aggregating to OHLCV...\n")
+
+# helper: aggregate for a single ticker
+agg_ohlcv_for_ticker <- function(df_ticker, time_col, price_col, vol_col = NULL, unit = "mins", period = 1) {
+  # round to floor period
+  if(unit == "mins") {
+    df_ticker <- df_ticker %>% mutate(period_ts = floor_date(.[[time_col]], unit = paste0(period, " minutes")))
+  } else {
+    df_ticker <- df_ticker %>% mutate(period_ts = floor_date(.[[time_col]], unit = paste0(period, " hours")))
+  }
+  grouped <- df_ticker %>%
+    group_by(period_ts) %>%
+    summarise(Open = first(.[[price_col]]),
+              High = max(.[[price_col]], na.rm = TRUE),
+              Low = min(.[[price_col]], na.rm = TRUE),
+              Close = last(.[[price_col]]),
+              Volume = if(!is.null(vol_col)) sum(.[[vol_col]], na.rm = TRUE) else n(),
+              .groups = "drop") %>%
+    arrange(period_ts)
+  grouped <- grouped %>% filter(!is.na(Open) & !is.na(Close))
+  return(grouped)
+}
+
+# Aggregate for selected tickers and save xts objects
+ohlcv_list <- list()
+for(tk in tickers_to_analyze) {
+  df_tk <- raw %>% filter((.data[[ticker_col]] == tk))
+  ohlcv <- agg_ohlcv_for_ticker(df_tk, time_col = time_col, price_col = price_col, vol_col = vol_col, unit = agg_unit, period = agg_period)
+  # convert to xts for quantmod plotting convenience
+  xt <- xts(ohlcv %>% select(Open,High,Low,Close,Volume), order.by = ohlcv$period_ts)
+  colnames(xt) <- c("Open","High","Low","Close","Volume")
+  ohlcv_list[[tk]] <- list(df = ohlcv, xts = xt)
+  # save csv
+  write_csv(ohlcv, file.path(output_dir, paste0("OHLCV_", tk, ".csv")))
+}
+
+# ---------------------------
+# 2. Candlestick charts using quantmod or plotly
+# ---------------------------
+cat("Creating candlestick plots...\n")
+for(tk in names(ohlcv_list)) {
+  xt <- ohlcv_list[[tk]]$xts
+  if(nrow(xt) < 5) next
+  # quantmod static plot
+  png(file.path(output_dir, paste0("candlestick_", tk, ".png")), width = 1200, height = 800)
+  try({
+    chartSeries(xt, name = paste("Candlestick:", tk), theme = chartTheme("white"), TA = NULL)
+  }, silent = TRUE)
+  dev.off()
+  # interactive plotly candlestick
+  df_plot <- ohlcv_list[[tk]]$df
+  fig <- plot_ly(df_plot, x = ~period_ts, type = "candlestick",
+                 open = ~Open, high = ~High, low = ~Low, close = ~Close,
+                 name = tk, hovertext = ~paste("Time:", period_ts, "<br>Open:", round(Open,2),
+                                               "<br>High:", round(High,2), "<br>Low:", round(Low,2), "<br>Close:", round(Close,2),
+                                               "<br>Volume:", Volume))
+  fig <- fig %>% layout(title = paste("Interactive Candlestick:", tk),
+                        xaxis = list(rangeslider = list(visible = FALSE)),
+                        yaxis = list(title = "Price"))
+  htmlwidgets::saveWidget(as_widget(fig), file.path(output_dir, paste0("candlestick_interactive_", tk, ".html")))
+}
+
+# ---------------------------
+# 3. Compute technical indicators (SMA, EMA, RSI) and visualize
+# ---------------------------
+cat("Computing indicators: SMA, EMA (20,50), RSI (14)...\n")
+for(tk in names(ohlcv_list)) {
+  df_o <- ohlcv_list[[tk]]$df
+  if(nrow(df_o) < 20) next
+  price_ts <- xts(df_o$Close, order.by = df_o$period_ts)
+  df_o$SMA20 <- SMA(df_o$Close, n = 20)
+  df_o$SMA50 <- SMA(df_o$Close, n = 50)
+  df_o$EMA20 <- EMA(df_o$Close, n = 20)
+  df_o$RSI14 <- RSI(df_o$Close, n = 14)
+  ohlcv_list[[tk]]$df <- df_o
+  # plot price + SMA/EMA + RSI subplot
+  p_price <- ggplot(df_o, aes(x = period_ts)) +
+    geom_line(aes(y = Close), color = "black") +
+    geom_line(aes(y = SMA20), color = "blue", na.rm = TRUE) +
+    geom_line(aes(y = SMA50), color = "red", na.rm = TRUE) +
+    geom_line(aes(y = EMA20), color = "green", linetype = "dashed", na.rm = TRUE) +
+    labs(title = paste("Price & Moving Averages:", tk), x = "Time", y = "Price") + theme_minimal()
+  p_rsi <- ggplot(df_o, aes(x = period_ts, y = RSI14)) + geom_line(color = "purple", na.rm = TRUE) +
+    geom_hline(yintercept = 70, linetype = "dashed", color = "red") +
+    geom_hline(yintercept = 30, linetype = "dashed", color = "blue") +
+    labs(title = paste("RSI (14):", tk), y = "RSI", x = "Time") + theme_minimal()
+  ggsave(file.path(output_dir, paste0("price_ma_rsi_", tk, ".png")), grid.arrange(p_price, p_rsi, ncol = 1), width = 12, height = 8)
+}
+
+# ---------------------------
+# 4. Intraday volatility patterns
+#    We compute per-period returns and estimate realized volatility (e.g., rolling sd)
+# ---------------------------
+cat("Analyzing intraday volatility patterns...\n")
+vol_patterns <- list()
+for(tk in names(ohlcv_list)) {
+  df_o <- ohlcv_list[[tk]]$df
+  if(nrow(df_o) < 30) next
+  # simple returns
+  df_o <- df_o %>% arrange(period_ts) %>% mutate(ret = log(Close / lag(Close)))
+  # realized vol: rolling std of returns across a window (e.g., 30 periods)
+  window <- min(60, floor(nrow(df_o)/4))  # heuristic
+  df_o$rv_roll <- zoo::rollapply(df_o$ret, width = window, FUN = function(x) sd(x, na.rm = TRUE), fill = NA, align = "right")
+  # intraday pattern: average volatility by hour-of-day if timestamps have time component
+  if(!is.null(df_o$period_ts)) {
+    df_o$hour <- lubridate::hour(df_o$period_ts)
+    intraday_pattern <- df_o %>% group_by(hour) %>% summarise(mean_rv = mean(rv_roll, na.rm = TRUE), n = n())
+    vol_patterns[[tk]] <- intraday_pattern
+    # plot
+    p_vol <- ggplot(intraday_pattern, aes(x = hour, y = mean_rv)) + geom_line() + geom_point() +
+      labs(title = paste("Average intraday volatility by hour -", tk), x = "Hour of day", y = "Rolling realized vol") + theme_minimal()
+    ggsave(file.path(output_dir, paste0("intraday_vol_hour_", tk, ".png")), p_vol, width = 8, height = 4)
+  }
+  ohlcv_list[[tk]]$df <- df_o
+}
+
+# Save vol patterns summary
+saveRDS(vol_patterns, file.path(output_dir, "intraday_vol_patterns.rds"))
+
+# ---------------------------
+# 5. Time-series decomposition (trend / season / noise)
+#    Use aggregated Close series (converted to ts with appropriate frequency).
+#    For intraday high-frequency, seasonalities may include daily cycles; we'll attempt STL on hourly/minute series
+# ---------------------------
+cat("Performing time-series decomposition (STL) where applicable...\n")
+for(tk in names(ohlcv_list)) {
+  df_o <- ohlcv_list[[tk]]$df
+  if(nrow(df_o) < 48) next
+  # pick frequency: if agg_unit == "mins" and period==1 and data spans multiple days,
+  # a daily seasonality frequency = number of periods per day (e.g., minutes per trading day)
+  # estimate periods per day: group by date and count average number of periods
+  df_o$date_only <- as.Date(df_o$period_ts)
+  avg_per_day <- df_o %>% group_by(date_only) %>% summarise(cnt = n()) %>% summarise(avg = round(mean(cnt, na.rm = TRUE))) %>% pull(avg)
+  if(is.na(avg_per_day) || avg_per_day < 2) next
+  freq <- avg_per_day
+  # create ts object
+  # ensure regularly spaced: we will use zoo/na.approx to fill missing periods (better approach is to reindex)
+  full_index <- seq(from = min(df_o$period_ts), to = max(df_o$period_ts), by = if(agg_unit=="mins") paste0(agg_period," min") else paste0(agg_period," hour"))
+  df_full <- tibble(period_ts = full_index) %>% left_join(df_o %>% select(period_ts, Close), by = "period_ts")
+  df_full$Close <- zoo::na.approx(df_full$Close, na.rm = FALSE)
+  # if still many NA, skip
+  if(sum(is.na(df_full$Close))/nrow(df_full) > 0.2) next
+  ts_close <- ts(df_full$Close, frequency = freq)
+  # apply STL (may be slow)
+  stl_res <- tryCatch({
+    stl(ts_close, s.window = "periodic")
+  }, error = function(e) NULL)
+  if(!is.null(stl_res)) {
+    png(file.path(output_dir, paste0("stl_", tk, ".png")), width = 1000, height = 700)
+    plot(stl_res, main = paste("STL Decomposition -", tk))
+    dev.off()
+    ohlcv_list[[tk]]$stl <- stl_res
+  }
+}
+
+# ---------------------------
+# 6. Forecasting: ARIMA & optional Prophet
+#    We'll forecast the aggregated Close using auto.arima.
+# ---------------------------
+cat("Forecasting with ARIMA (auto.arima) and optional Prophet...\n")
+forecast_results <- list()
+for(tk in names(ohlcv_list)) {
+  df_o <- ohlcv_list[[tk]]$df
+  if(nrow(df_o) < 50) next
+  # prepare regular ts as above
+  # reindex to regular spacing
+  full_index <- seq(from = min(df_o$period_ts), to = max(df_o$period_ts), by = if(agg_unit=="mins") paste0(agg_period," min") else paste0(agg_period," hour"))
+  df_full <- tibble(period_ts = full_index) %>% left_join(df_o %>% select(period_ts, Close), by = "period_ts")
+  df_full$Close <- zoo::na.approx(df_full$Close, na.rm = FALSE)
+  if(sum(is.na(df_full$Close))/nrow(df_full) > 0.2) next
+  # use regular time series but downsample if too long to keep auto.arima manageable
+  # convert to numeric vector and create ts with frequency = avg_per_day
+  avg_per_day <- df_full %>% mutate(d=as.Date(period_ts)) %>% group_by(d) %>% summarise(cnt=n()) %>% summarise(avg=round(mean(cnt))) %>% pull(avg)
+  freq <- ifelse(is.na(avg_per_day) || avg_per_day < 2, 1, avg_per_day)
+  ts_close <- ts(as.numeric(df_full$Close), frequency = freq)
+  # split train/test: last h points for test (h = forecast_h)
+  h <- min(forecast_h, length(ts_close) %/% 4)
+  if(h < 1) next
+  train_ts <- window(ts_close, end = length(ts_close)-h)
+  test_ts  <- window(ts_close, start = length(ts_close)-h+1)
+  fit_arima <- tryCatch(auto.arima(train_ts), error = function(e) NULL)
+  if(!is.null(fit_arima)) {
+    f_arima <- forecast(fit_arima, h = h)
+    # compute accuracy
+    acc <- accuracy(f_arima, test_ts)
+    # save plots
+    png(file.path(output_dir, paste0("forecast_arima_", tk, ".png")), width = 1000, height = 600)
+    plot(f_arima, main = paste("ARIMA Forecast -", tk))
+    lines(test_ts, col = "black")
+    dev.off()
+    forecast_results[[tk]] <- list(arima = f_arima, acc = acc)
+  }
+  # optional Prophet (if installed)
+  if("prophet" %in% installed.packages()[,1]) {
+    # prepare dataframe with ds, y
+    df_prop <- tibble(ds = df_full$period_ts, y = as.numeric(df_full$Close)) %>% filter(!is.na(y))
+    # prophet requires reasonable number of points and continuous ds
+    if(nrow(df_prop) > 50) {
+      m <- prophet::prophet(df_prop, yearly.seasonality = FALSE, weekly.seasonality = FALSE, daily.seasonality = TRUE)
+      future <- prophet::make_future_dataframe(m, periods = h, freq = if(agg_unit=="mins") paste0(agg_period," mins") else paste0(agg_period," hours"))
+      fcst <- predict(m, future)
+      # take forecast tail
+      png(file.path(output_dir, paste0("forecast_prophet_", tk, ".png")), width = 1000, height = 600)
+      prophet::plot(m, fcst)
+      dev.off()
+      forecast_results[[tk]]$prophet <- list(model = m, forecast = fcst)
+    }
+  }
+}
+saveRDS(forecast_results, file.path(output_dir, "forecast_results.rds"))
+
+# ---------------------------
+# 7. Interpretations & Risk Discussion output to a text file
+# ---------------------------
+cat("Writing interpretation and risk notes...\n")
+sink(file.path(output_dir, "interpretation_and_risks.txt"))
+cat("High-frequency stock data analysis — Interpretation & Risks\n\n")
+cat("1) OHLC Aggregation\n")
+cat(" - Aggregation window:", agg_period, agg_unit, "\n")
+cat(" - Aggregated OHLCV files saved for each ticker: ", paste0(names(ohlcv_list), collapse = ", "), "\n\n")
+
+cat("2) Technical Indicators\n")
+cat(" - SMA/EMA provide moving-average-based trend smoothing. Crossovers (SMA20 > SMA50 or vice versa) indicate short-term trend shifts.\n")
+cat(" - RSI(14) indicates overbought (>70) / oversold (<30) levels; interpret in context of volatility.\n\n")
+
+cat("3) Intraday Volatility Patterns\n")
+cat(" - Hour-of-day volatility plots saved. Typical pattern: higher volatility at open and close of trading day.\n")
+cat(" - Identify bursts of realized volatility (rv_roll). These can indicate news, market microstructure effects or flash events.\n\n")
+
+cat("4) Decomposition & Forecasting\n")
+cat(" - STL decomposition may expose daily cyclical patterns (microstructure) and trend.\n")
+cat(" - auto.arima forecasts saved. Performance metrics (accuracy) are saved in forecast_results.rds.\n\n")
+
+cat("5) Risks and Caveats\n")
+cat(" - Microstructure noise: bid-ask bounce and irregular sampling bias high-frequency returns; naive use of tick-level returns overestimates volatility.\n")
+cat(" - Non-synchronous trading and thin liquidity for some tickers can produce misleading OHLC summaries.\n")
+cat(" - Overfitting: high-frequency patterns are often ephemeral; models trained on short periods may fail out-of-sample.\n")
+cat(" - Forecasting with ARIMA/Prophet on HF data often has low signal-to-noise ratio; use with caution and combine with risk limits.\n")
+cat(" - Transaction costs, market impact, and latency make HF trading strategies difficult in practice.\n\n")
+
+cat("6) Practical recommendations\n")
+cat(" - Use realized volatility estimators that correct for microstructure (e.g., subsampling or two-scale estimators) when measuring volatility.\n")
+cat(" - Apply pre-filtering: remove outlier trades, erroneous timestamps, and isolate regular market hours.\n")
+cat(" - Use robust models (regularization, cross-validation) and combine signals (indicator ensemble) rather than single metric.\n")
+cat(" - Backtest strategies with realistic assumptions for slippage and costs.\n")
+cat(" - For intraday risk monitoring, build thresholded alerts on realized volatility and order-book metrics.\n")
+sink()
+
+cat("All outputs saved under:", output_dir, "\n")

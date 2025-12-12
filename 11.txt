@@ -1,0 +1,526 @@
+11. Designing a Financial Risk Assessment Using Stock Market Data
+A financial analyst gives you daily OHLC (Open, High, Low, Close) and Volume data
+for 100 companies. Create EDA that:
+1. Removes outliers using NumPy percentile filters.
+2. Creates hierarchical indexing (Sector → Company → Date).
+3. Builds pivot tables for volatility comparison.
+4. Creates an interactive candlestick visualization with tooltips.
+Evaluate which sectors show unstable behavior and justify.
+
+
+
+# Financial Risk Assessment EDA (R)
+# - Removes outliers by percentile filters (per company)
+# - Builds hierarchical grouping (Sector -> Company -> Date)
+# - Computes volatility and pivot tables
+# - Interactive candlestick visualization with tooltips
+#
+# Requires: dplyr, tidyr, lubridate, plotly
+# install.packages(c("dplyr","tidyr","lubridate","plotly"))
+
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(plotly)
+
+set.seed(42)
+
+# ---------------------------
+# 1) SIMULATE SAMPLE DATA
+# ---------------------------
+# 100 companies across 6 sectors, 2 years ~ 504 trading days
+sectors <- c("Technology","Finance","Healthcare","Energy","Consumer","Industrial")
+n_companies <- 100
+companies <- paste0("C", sprintf("%03d", 1:n_companies))
+company_sector <- data.frame(
+  Company = companies,
+  Sector = sample(sectors, n_companies, replace = TRUE),
+  stringsAsFactors = FALSE
+)
+
+dates <- seq.Date(from = as.Date("2023-01-02"), to = as.Date("2024-12-31"), by = "day")
+# keep weekdays only (approx trading days)
+dates <- dates[!weekdays(dates) %in% c("Saturday","Sunday")]
+
+# create OHLCV per company per date (simulate random walk)
+make_company_prices <- function(comp) {
+  n <- length(dates)
+  # start price random between 10 and 200
+  price <- numeric(n)
+  price[1] <- runif(1, 10, 200)
+  for(i in 2:n) {
+    # daily return mean 0, sd depends on a random company volatility factor
+    vol_factor <- runif(1, 0.8, 2.5)  # some companies more volatile
+    ret <- rnorm(1, mean = 0, sd = 0.01 * vol_factor)
+    price[i] <- price[i-1] * exp(ret)
+  }
+  # build OHLC from price with intra-day noise
+  open <- price
+  close <- price * (1 + rnorm(n, 0, 0.008))
+  high <- pmax(open, close) * (1 + runif(n, 0, 0.01))
+  low  <- pmin(open, close) * (1 - runif(n, 0, 0.01))
+  vol  <- round(runif(n, 50000, 500000) * (1 + runif(1, -0.5, 1.5)))
+  data.frame(Date = dates, Open = open, High = high, Low = low, Close = close, Volume = vol)
+}
+
+# build full dataset
+df_list <- lapply(companies, function(cmp) {
+  d <- make_company_prices(cmp)
+  d$Company <- cmp
+  d
+})
+raw_df <- bind_rows(df_list) %>% left_join(company_sector, by = "Company") %>%
+  select(Sector, Company, Date, Open, High, Low, Close, Volume)
+
+# Inject occasional extreme outliers to simulate errors / flash events
+set.seed(99)
+n_out <- 400
+idx_out <- sample(1:nrow(raw_df), n_out)
+raw_df$Close[idx_out] <- raw_df$Close[idx_out] * runif(n_out, 3, 10)   # huge spikes
+raw_df$Volume[sample(1:nrow(raw_df), n_out/2)] <- raw_df$Volume[sample(1:nrow(raw_df), n_out/2)] * 10
+
+# ---------------------------
+# 2) Data Quality & Summary (before)
+# ---------------------------
+summary_before <- raw_df %>%
+  group_by(Sector) %>%
+  summarise(Count = n(),
+            MinClose = min(Close, na.rm = TRUE),
+            MaxClose = max(Close, na.rm = TRUE),
+            MedianVol = median(Volume, na.rm = TRUE),
+            .groups = "drop")
+
+print("Summary BEFORE cleaning (head):")
+print(head(summary_before))
+
+# ---------------------------
+# 3) OUTLIER REMOVAL: percentile filters per company
+#    (NumPy-style percentile trimming: keep values between p_low and p_high)
+# ---------------------------
+p_low <- 0.01
+p_high <- 0.99
+
+# compute per-company thresholds and filter
+thresholds <- raw_df %>%
+  group_by(Company) %>%
+  summarise(
+    Close_low = quantile(Close, probs = p_low, na.rm = TRUE),
+    Close_high = quantile(Close, probs = p_high, na.rm = TRUE),
+    Volume_low = quantile(Volume, probs = p_low, na.rm = TRUE),
+    Volume_high = quantile(Volume, probs = p_high, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cleaned_df <- raw_df %>%
+  left_join(thresholds, by = "Company") %>%
+  # boolean mask: keep rows where close and volume within percentile bounds
+  filter(Close >= Close_low & Close <= Close_high &
+         Volume >= Volume_low & Volume <= Volume_high) %>%
+  select(Sector, Company, Date, Open, High, Low, Close, Volume)
+
+# Count how many rows removed per company (for diagnostics)
+removal_stats <- raw_df %>%
+  group_by(Company) %>%
+  summarise(Orig = n(), .groups = "drop") %>%
+  left_join(cleaned_df %>% group_by(Company) %>% summarise(Clean = n(), .groups = "drop"),
+            by = "Company") %>%
+  mutate(Clean = ifelse(is.na(Clean), 0L, Clean),
+         Removed = Orig - Clean) %>%
+  arrange(desc(Removed))
+
+print("Top 6 companies by removed rows (diagnostic):")
+print(head(removal_stats, 6))
+
+# ---------------------------
+# 4) HIERARCHICAL INDEXING (Sector -> Company -> Date)
+#    We'll compute daily returns and volatility in this hierarchy.
+# ---------------------------
+hier_df <- cleaned_df %>%
+  arrange(Sector, Company, Date) %>%
+  group_by(Sector, Company) %>%
+  mutate(
+    Return = (Close / lag(Close) - 1),        # simple daily return
+    LogRet = log(Close / lag(Close))
+  ) %>%
+  ungroup()
+
+# ---------------------------
+# 5) VOLATILITY METRICS & PIVOT TABLES
+#    - Company-level annualized volatility (using daily log returns)
+#    - Sector-level aggregation (mean, median, sd of company volatilities)
+# ---------------------------
+company_vol <- hier_df %>%
+  group_by(Sector, Company) %>%
+  summarise(
+    N = sum(!is.na(LogRet)),
+    Vol_daily = sd(LogRet, na.rm = TRUE),
+    Vol_ann = Vol_daily * sqrt(252),  # annualize
+    Avg_Volume = mean(Volume, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Vol_ann))
+
+# Pivot-style table: Sector -> aggregated volatility measures
+sector_pivot <- company_vol %>%
+  group_by(Sector) %>%
+  summarise(
+    Companies = n(),
+    Mean_Vol_ann = mean(Vol_ann, na.rm = TRUE),
+    Median_Vol_ann = median(Vol_ann, na.rm = TRUE),
+    SD_Vol_ann = sd(Vol_ann, na.rm = TRUE),
+    Avg_Volume = mean(Avg_Volume, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Mean_Vol_ann))
+
+print("Sector volatility pivot (mean, median, sd):")
+print(sector_pivot)
+
+# Also produce a wide pivot for quick lookup (Sector x Company -> Volatility)
+pivot_wide <- company_vol %>%
+  select(Sector, Company, Vol_ann) %>%
+  pivot_wider(names_from = Company, values_from = Vol_ann)
+
+# ---------------------------
+# 6) IDENTIFY UNSTABLE SECTORS
+#    Define "unstable" as sectors with mean volatility in the top 25% of sectors
+# ---------------------------
+vol_threshold <- quantile(sector_pivot$Mean_Vol_ann, probs = 0.75, na.rm = TRUE)
+unstable_sectors <- sector_pivot %>%
+  mutate(Unstable = Mean_Vol_ann >= vol_threshold) %>%
+  arrange(desc(Mean_Vol_ann))
+
+print("Sectors flagged by volatility (with Unstable TRUE):")
+print(unstable_sectors)
+
+# Provide justification table listing top companies in unstable sectors
+top_companies_unstable <- company_vol %>%
+  filter(Sector %in% unstable_sectors$Sector[unstable_sectors$Unstable]) %>%
+  arrange(Sector, desc(Vol_ann)) %>%
+  group_by(Sector) %>%
+  slice_head(n = 5) %>%
+  ungroup()
+
+print("Top companies (by vol) within unstable sectors:")
+print(top_companies_unstable)
+
+# ---------------------------
+# 7) INTERACTIVE CANDLESTICK VISUALIZATION (plotly)
+#    Provide a helper function to create candlestick for a company
+# ---------------------------
+plot_candlestick_company <- function(company_code) {
+  dat <- cleaned_df %>% filter(Company == company_code) %>% arrange(Date)
+  if(nrow(dat) == 0) stop("No data for this company after cleaning.")
+  # find sector for tooltip
+  sector_name <- unique(company_sector$Sector[company_sector$Company == company_code])
+  fig <- plot_ly(dat, x = ~Date, type = "candlestick",
+                 open = ~Open, high = ~High, low = ~Low, close = ~Close,
+                 name = company_code,
+                 hoverinfo = "text",
+                 text = ~paste("Company:", Company,
+                               "<br>Sector:", sector_name,
+                               "<br>Date:", Date,
+                               "<br>Open:", round(Open,2),
+                               "<br>High:", round(High,2),
+                               "<br>Low:", round(Low,2),
+                               "<br>Close:", round(Close,2),
+                               "<br>Volume:", formatC(Volume, big.mark = ",")))
+  # add moving average (optional)
+  dat <- dat %>% arrange(Date) %>% mutate(MA20 = zoo::rollmean(Close, k = 20, fill = NA, align = "right"))
+  fig <- fig %>% add_lines(x = dat$Date, y = dat$MA20, name = "MA20", inherit = FALSE)
+  fig <- fig %>% layout(title = paste("Candlestick for", company_code),
+                        xaxis = list(rangeslider = list(visible = FALSE)),
+                        yaxis = list(title = "Price"))
+  fig
+}
+
+# Example: plot candlestick for the most volatile company
+top_company <- company_vol$Company[1]
+cat("Creating candlestick for top volatile company:", top_company, "\n")
+# To display in RStudio viewer or browser:
+# plot_candlestick_company(top_company)
+
+# ---------------------------
+# 8) EVALUATION / JUSTIFICATION (text)
+# ---------------------------
+# Short textual evaluation printed to console:
+eval_lines <- list()
+eval_lines[[1]] <- paste0("Number of sectors analyzed: ", nrow(sector_pivot))
+eval_lines[[2]] <- paste0("Volatility threshold (75th percentile of sector mean vol): ", round(vol_threshold, 5))
+eval_lines[[3]] <- paste0("Sectors flagged unstable: ", paste(unstable_sectors$Sector[unstable_sectors$Unstable], collapse = ", "))
+eval_lines[[4]] <- "Justification summary:"
+eval_lines[[5]] <- " - We compute company-level annualized volatility from daily log-returns, then collapse to sector-level means."
+eval_lines[[6]] <- " - Sectors with mean annualized volatility in the top quartile are flagged 'unstable' (likely higher risk)."
+eval_lines[[7]] <- " - Within unstable sectors, individual companies with the highest volatilities are candidates for deeper risk review (news, liquidity, leverage)."
+eval_lines[[8]] <- " - We removed extreme price/volume outliers using company-specific 1st/99th percentile filters to avoid single-day flash events dominating volatility."
+cat(paste(unlist(eval_lines), collapse = "\n"), "\n")
+
+# ---------------------------
+# 9) OPTIONAL: Save key tables (CSV) for reporting
+# ---------------------------
+# write.csv(company_vol, "company_volatility.csv", row.names = FALSE)
+# write.csv(sector_pivot, "sector_pivot.csv", row.names = FALSE)
+# write.csv(removal_stats, "removal_stats.csv", row.names = FALSE)
+
+# End of script
+
+
+
+
+
+
+
+
+
+app.R
+
+shiny::runApp("app.R")
+
+# app.R - Shiny app: Candlestick viewer + Downside Volatility
+# Requires: shiny, dplyr, tidyr, lubridate, plotly, zoo
+# install.packages(c("shiny","dplyr","tidyr","lubridate","plotly","zoo"))
+
+library(shiny)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(plotly)
+library(zoo)
+
+set.seed(42)
+
+# ---------------------------
+# SIMULATE SAMPLE DATA (same shape as prior script)
+# ---------------------------
+sectors <- c("Technology","Finance","Healthcare","Energy","Consumer","Industrial")
+n_companies <- 100
+companies <- paste0("C", sprintf("%03d", 1:n_companies))
+company_sector <- data.frame(
+  Company = companies,
+  Sector = sample(sectors, n_companies, replace = TRUE),
+  stringsAsFactors = FALSE
+)
+
+dates <- seq.Date(from = as.Date("2023-01-02"), to = as.Date("2024-12-31"), by = "day")
+dates <- dates[!weekdays(dates) %in% c("Saturday","Sunday")]  # weekdays only
+
+make_company_prices <- function(comp) {
+  n <- length(dates)
+  price <- numeric(n)
+  price[1] <- runif(1, 10, 200)
+  vol_factor <- runif(1, 0.8, 2.5)
+  for(i in 2:n) {
+    ret <- rnorm(1, mean = 0, sd = 0.01 * vol_factor)
+    price[i] <- price[i-1] * exp(ret)
+  }
+  open <- price
+  close <- price * (1 + rnorm(n, 0, 0.008))
+  high <- pmax(open, close) * (1 + runif(n, 0, 0.01))
+  low  <- pmin(open, close) * (1 - runif(n, 0, 0.01))
+  vol  <- round(runif(n, 50000, 500000) * (1 + runif(1, -0.5, 1.5)))
+  data.frame(Date = dates, Open = open, High = high, Low = low, Close = close, Volume = vol)
+}
+
+df_list <- lapply(companies, function(cmp) {
+  d <- make_company_prices(cmp)
+  d$Company <- cmp
+  d
+})
+raw_df <- bind_rows(df_list) %>% left_join(company_sector, by = "Company") %>%
+  select(Sector, Company, Date, Open, High, Low, Close, Volume)
+
+# Inject occasional extreme outliers to simulate errors / flash events
+set.seed(99)
+n_out <- 400
+idx_out <- sample(1:nrow(raw_df), n_out)
+raw_df$Close[idx_out] <- raw_df$Close[idx_out] * runif(n_out, 3, 10)   # huge spikes
+raw_df$Volume[sample(1:nrow(raw_df), n_out/2)] <- raw_df$Volume[sample(1:nrow(raw_df), n_out/2)] * 10
+
+# ---------------------------
+# OUTLIER REMOVAL: company percentile trimming
+# ---------------------------
+p_low <- 0.01
+p_high <- 0.99
+
+thresholds <- raw_df %>%
+  group_by(Company) %>%
+  summarise(
+    Close_low = quantile(Close, probs = p_low, na.rm = TRUE),
+    Close_high = quantile(Close, probs = p_high, na.rm = TRUE),
+    Volume_low = quantile(Volume, probs = p_low, na.rm = TRUE),
+    Volume_high = quantile(Volume, probs = p_high, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cleaned_df <- raw_df %>%
+  left_join(thresholds, by = "Company") %>%
+  filter(Close >= Close_low & Close <= Close_high &
+         Volume >= Volume_low & Volume <= Volume_high) %>%
+  select(Sector, Company, Date, Open, High, Low, Close, Volume)
+
+# ---------------------------
+# Compute returns, volatility, downside volatility
+# ---------------------------
+# daily log returns per company
+ret_df <- cleaned_df %>%
+  arrange(Company, Date) %>%
+  group_by(Sector, Company) %>%
+  mutate(
+    LogRet = log(Close / lag(Close)),
+    Return = (Close / lag(Close) - 1)
+  ) %>%
+  ungroup()
+
+# Helper: downside deviation (daily) relative to target (default 0)
+downside_dev_daily <- function(returns, target = 0) {
+  # returns: numeric vector of daily returns (log or simple, consistent usage)
+  r <- returns[!is.na(returns)]
+  if(length(r) == 0) return(NA_real_)
+  # use log-returns (r) and target in same units; for this app we'll compute on LogRet with target=0
+  downside_vals <- pmin(0, r - target)
+  sqrt(mean(downside_vals^2, na.rm = TRUE))
+}
+
+company_stats <- ret_df %>%
+  group_by(Sector, Company) %>%
+  summarise(
+    N = sum(!is.na(LogRet)),
+    Vol_daily = sd(LogRet, na.rm = TRUE),
+    Vol_ann = Vol_daily * sqrt(252),
+    Downside_daily = downside_dev_daily(LogRet, target = 0),
+    Downside_ann = Downside_daily * sqrt(252),
+    Avg_Volume = mean(Volume, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Downside_ann))
+
+# Small safety: replace Inf/NaN with NA
+company_stats <- company_stats %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.infinite(.) | is.nan(.), NA_real_, .)))
+
+# ---------------------------
+# SHINY UI / SERVER
+# ---------------------------
+ui <- fluidPage(
+  titlePanel("Candlestick Viewer + Downside Volatility Explorer"),
+  sidebarLayout(
+    sidebarPanel(
+      selectInput("sector", "Select Sector:", choices = sort(unique(company_stats$Sector))),
+      uiOutput("company_ui"),
+      dateRangeInput("daterange", "Date range:",
+                     start = min(cleaned_df$Date), end = max(cleaned_df$Date),
+                     min = min(cleaned_df$Date), max = max(cleaned_df$Date)),
+      numericInput("ma_window", "Show Moving Average (days):", value = 20, min = 1, max = 120),
+      hr(),
+      h4("Selected Company Metrics:"),
+      verbatimTextOutput("metrics"),
+      hr(),
+      h4("Top companies in sector by Downside Volatility (annualized)"),
+      tableOutput("top_table")
+    ),
+    mainPanel(
+      tabsetPanel(
+        tabPanel("Candlestick", plotlyOutput("candlestick", height = "600px")),
+        tabPanel("Volatility Scatter", plotlyOutput("vol_scatter", height = "600px")),
+        tabPanel("Company Data", plotlyOutput("returns_hist", height = "400px"))
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  # dynamic company list based on sector
+  output$company_ui <- renderUI({
+    req(input$sector)
+    comps <- company_stats %>% filter(Sector == input$sector) %>% arrange(Company) %>% pull(Company)
+    selectInput("company", "Select Company:", choices = comps, selected = comps[1])
+  })
+
+  # reactive subset for selected company and date range
+  company_data <- reactive({
+    req(input$company)
+    dat <- cleaned_df %>%
+      filter(Company == input$company, Date >= input$daterange[1], Date <= input$daterange[2]) %>%
+      arrange(Date)
+    dat
+  })
+
+  # metrics output: volatility & downside vol
+  output$metrics <- renderPrint({
+    req(input$company)
+    st <- company_stats %>% filter(Company == input$company)
+    if(nrow(st) == 0) {
+      cat("No stats available for this company.")
+      return()
+    }
+    cat("Company:", input$company, "\n")
+    cat("Sector:", st$Sector, "\n")
+    cat("Observations (N):", st$N, "\n")
+    cat(sprintf("Annualized Volatility (log-returns): %.4f", st$Vol_ann), "\n")
+    cat(sprintf("Annualized Downside Volatility (target=0): %.4f", st$Downside_ann), "\n")
+    cat(sprintf("Average Daily Volume: %s", format(round(st$Avg_Volume), big.mark = ",")), "\n")
+  })
+
+  # top table
+  output$top_table <- renderTable({
+    req(input$sector)
+    company_stats %>%
+      filter(Sector == input$sector) %>%
+      arrange(desc(Downside_ann)) %>%
+      select(Company, N, Vol_ann, Downside_ann, Avg_Volume) %>%
+      mutate(
+        Vol_ann = round(Vol_ann, 6),
+        Downside_ann = round(Downside_ann, 6),
+        Avg_Volume = format(round(Avg_Volume), big.mark = ",")
+      ) %>%
+      head(10)
+  }, striped = TRUE, hover = TRUE, spacing = "s")
+
+  # candlestick plot
+  output$candlestick <- renderPlotly({
+    dat <- company_data()
+    req(nrow(dat) > 0)
+    # 20-day MA or user MA
+    ma_k <- as.integer(input$ma_window)
+    dat <- dat %>% arrange(Date) %>% mutate(MA = zoo::rollmean(Close, k = ma_k, fill = NA, align = "right"))
+    fig <- plot_ly(dat, x = ~Date, type = "candlestick",
+                   open = ~Open, high = ~High, low = ~Low, close = ~Close,
+                   name = input$company,
+                   hoverinfo = "text",
+                   text = ~paste("Date:", Date,
+                                 "<br>Open:", round(Open,2),
+                                 "<br>High:", round(High,2),
+                                 "<br>Low:", round(Low,2),
+                                 "<br>Close:", round(Close,2),
+                                 "<br>Volume:", formatC(Volume, big.mark = ",")))
+    fig <- fig %>% add_lines(x = dat$Date, y = dat$MA, name = paste0("MA", ma_k), inherit = FALSE)
+    fig %>% layout(title = paste("Candlestick:", input$company),
+                   xaxis = list(rangeslider = list(visible = TRUE)), yaxis = list(title = "Price"))
+  })
+
+  # volatility scatter across companies in sector
+  output$vol_scatter <- renderPlotly({
+    req(input$sector)
+    dat <- company_stats %>% filter(Sector == input$sector)
+    fig <- plot_ly(dat, x = ~Vol_ann, y = ~Downside_ann, text = ~Company, mode = "markers",
+                   marker = list(size = 10), hoverinfo = "text") %>%
+      layout(title = paste("Volatility vs Downside Volatility -", input$sector),
+             xaxis = list(title = "Annualized Volatility"),
+             yaxis = list(title = "Annualized Downside Volatility"))
+    fig
+  })
+
+  # returns histogram for selected company
+  output$returns_hist <- renderPlotly({
+    st <- ret_df %>% filter(Company == input$company, !is.na(LogRet))
+    if(nrow(st) == 0) {
+      return(NULL)
+    }
+    fig <- plot_ly(st, x = ~LogRet, type = "histogram") %>%
+      layout(title = paste("Log-return Histogram:", input$company),
+             xaxis = list(title = "Log-return"), yaxis = list(title = "Count"))
+    fig
+  })
+}
+
+shinyApp(ui, server)

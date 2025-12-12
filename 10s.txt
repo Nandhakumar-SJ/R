@@ -1,0 +1,124 @@
+10s
+
+
+
+Environmental analysts need to clean pollution data to study trends accurately.
+1. Filter rows with invalid pollutant values (negative, NA, or &gt;2000).
+2. Remove variables not relevant to analysis (e.g., station address strings).
+3. Use filter() to extract only polluted days:
+o PM2.5 &gt; 60
+o PM10 &gt; 100
+4. Detect outliers for PM2.5 using:
+o Boxplot stats
+o Quantile-based trimming
+5. Plot daily mean PM2.5 levels using a smooth line plot (geom_smooth).
+6. Use facet_grid() to visualize pollutant patterns across cities.
+
+
+# ---------------------------------------------------------
+# Load libraries
+# ---------------------------------------------------------
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+
+# ---------------------------------------------------------
+# Load dataset
+# ---------------------------------------------------------
+poll <- read.csv("pollution_data.csv")
+
+# Convert Date column
+poll$Date <- ymd(poll$Date)
+
+# ---------------------------------------------------------
+# 1. Filter invalid pollutant values (negative, NA, >2000)
+# ---------------------------------------------------------
+
+poll_clean <- poll %>%
+  filter(
+    PM2.5 >= 0 & PM2.5 <= 2000,
+    PM10 >= 0 & PM10 <= 2000,
+    NO2 >= 0 & NO2 <= 2000,
+    SO2 >= 0 & SO2 <= 2000,
+    !is.na(PM2.5),
+    !is.na(PM10)
+  )
+
+cat("Rows before cleaning:", nrow(poll), "\n")
+cat("Rows after cleaning :", nrow(poll_clean), "\n")
+
+# ---------------------------------------------------------
+# 2. Remove irrelevant text variables (station address, etc.)
+# ---------------------------------------------------------
+
+poll_clean <- poll_clean %>%
+  select(-contains("address"),
+         -contains("station"),
+         -contains("location_details"))
+
+# ---------------------------------------------------------
+# 3. Extract only polluted days (filter)
+# ---------------------------------------------------------
+
+polluted_days <- poll_clean %>%
+  filter(PM2.5 > 60, PM10 > 100)
+
+cat("Polluted days:", nrow(polluted_days), "\n")
+
+# ---------------------------------------------------------
+# 4. Detect outliers in PM2.5 using:
+#    a. Boxplot stats
+#    b. Quantile trimming
+# ---------------------------------------------------------
+
+# ---- a. Boxplot-based detection ----
+bp <- boxplot.stats(poll_clean$PM2.5)
+boxplot_outliers <- bp$out
+length(boxplot_outliers)
+
+# ---- b. Quantile-based trimming ----
+lower_q <- quantile(poll_clean$PM2.5, 0.01)
+upper_q <- quantile(poll_clean$PM2.5, 0.99)
+
+trimmed_data <- poll_clean %>%
+  filter(PM2.5 >= lower_q & PM2.5 <= upper_q)
+
+cat("Rows after quantile trimming:", nrow(trimmed_data), "\n")
+
+# ---------------------------------------------------------
+# 5. Plot daily mean PM2.5 with smooth trend
+# ---------------------------------------------------------
+
+daily_mean <- poll_clean %>%
+  group_by(Date) %>%
+  summarise(mean_PM25 = mean(PM2.5))
+
+ggplot(daily_mean, aes(x = Date, y = mean_PM25)) +
+  geom_line(color = "steelblue") +
+  geom_smooth(method = "loess", se = FALSE, color = "darkred", size = 1) +
+  labs(
+    title = "Daily Mean PM2.5 Levels with Trend",
+    x = "Date",
+    y = "PM2.5 (µg/m³)"
+  ) +
+  theme_minimal()
+
+# ---------------------------------------------------------
+# 6. facet_grid() to visualize pollutant patterns across cities
+# ---------------------------------------------------------
+
+poll_long <- poll_clean %>%
+  select(City, Date, PM2.5, PM10, NO2, SO2) %>%
+  tidyr::pivot_longer(cols = c(PM2.5, PM10, NO2, SO2),
+                      names_to = "Pollutant",
+                      values_to = "Value")
+
+ggplot(poll_long, aes(x = Date, y = Value, color = Pollutant)) +
+  geom_line() +
+  facet_grid(City ~ Pollutant, scales = "free_y") +
+  labs(
+    title = "Pollutant Patterns Across Cities",
+    x = "Date",
+    y = "Pollutant Level"
+  ) +
+  theme_minimal()
